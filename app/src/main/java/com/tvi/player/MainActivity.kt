@@ -1,6 +1,7 @@
 package com.tvi.player
 
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.*
@@ -18,9 +19,12 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        // منع دخول الشاومي بوكس في وضع السكرين سيفر أثناء تشغيل التطبيق
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
         repository = PlaylistRepository(this)
 
-        // تشغيل خادم الإعداد المحلي على المنفذ 8080 لإدخال الاشتراك من الجوال
         webServer = LocalWebServer(repository) {
             triggerPlaylistSync()
         }.also {
