@@ -53,7 +53,6 @@ interface TviDao {
     @Query("DELETE FROM channels")
     suspend fun clearChannels()
 
-    // دعم الترتيب الأبجدي أو التلقائي للمجموعات
     @Query("""
         SELECT * FROM categories
         WHERE isHidden = 0
@@ -66,7 +65,6 @@ interface TviDao {
     @Query("SELECT * FROM categories ORDER BY serverOrder ASC")
     suspend fun getAllCategories(): List<CategoryEntity>
 
-    // دعم الترتيب الأبجدي أو اليدوي أو التلقائي للقنوات بدون حد 500
     @Query("""
         SELECT * FROM channels
         WHERE isHidden = 0 AND categoryId = :categoryId
@@ -77,23 +75,29 @@ interface TviDao {
     """)
     suspend fun getChannelsByCategory(categoryId: String, sortMode: String): List<ChannelEntity>
 
-    // بحث فوري في كامل القنوات
+    // تمت إزالة LIMIT 100 لعرض جميع القنوات المطابقة للاسم
     @Query("""
         SELECT * FROM channels
         WHERE isHidden = 0 AND name LIKE '%' || :query || '%'
         ORDER BY name COLLATE NOCASE ASC
-        LIMIT 100
     """)
     suspend fun searchChannels(query: String): List<ChannelEntity>
 
     @Query("SELECT * FROM channels WHERE isFavorite = 1 AND isHidden = 0 ORDER BY name COLLATE NOCASE ASC")
     suspend fun getFavoriteChannels(): List<ChannelEntity>
 
+    // جلب القنوات المخفية لعرضها في آخر مجموعة
+    @Query("SELECT * FROM channels WHERE isHidden = 1 ORDER BY name COLLATE NOCASE ASC")
+    suspend fun getHiddenChannels(): List<ChannelEntity>
+
     @Query("SELECT * FROM channels WHERE isPinnedAudio = 1 ORDER BY name COLLATE NOCASE ASC")
     suspend fun getPinnedAudioChannels(): List<ChannelEntity>
 
     @Query("UPDATE channels SET isFavorite = :favorite WHERE streamId = :streamId")
     suspend fun setChannelFavorite(streamId: Int, favorite: Boolean)
+
+    @Query("UPDATE channels SET isHidden = :hidden WHERE streamId = :streamId")
+    suspend fun setChannelHidden(streamId: Int, hidden: Boolean)
 
     @Query("UPDATE channels SET isPinnedAudio = :pinned WHERE streamId = :streamId")
     suspend fun setChannelPinnedAudio(streamId: Int, pinned: Boolean)
