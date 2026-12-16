@@ -19,13 +19,11 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-
-        // منع دخول الشاومي بوكس في وضع السكرين سيفر أثناء تشغيل التطبيق
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         repository = PlaylistRepository(this)
 
-        webServer = LocalWebServer(repository) {
+        webServer = LocalWebServer(this, repository) {
             triggerPlaylistSync()
         }.also {
             runCatching { it.start() }
