@@ -52,6 +52,7 @@ interface TviDao {
     @Query("SELECT * FROM categories ORDER BY serverOrder ASC")
     suspend fun getAllCategories(): List<CategoryEntity>
 
+    // تمت إزالة حد 500 قناة لعرض كامل قنوات المجموعة
     @Query("""
         SELECT * FROM channels
         WHERE isHidden = 0 AND categoryId = :categoryId
@@ -59,7 +60,6 @@ interface TviDao {
             CASE WHEN :sortMode = 'AUTO' THEN serverOrder END ASC,
             CASE WHEN :sortMode = 'ALPHA' THEN name END ASC,
             CASE WHEN :sortMode = 'MANUAL' THEN manualOrder END ASC
-        LIMIT 500
     """)
     suspend fun getChannelsByCategory(categoryId: String, sortMode: String): List<ChannelEntity>
 
