@@ -5,6 +5,7 @@ import android.net.Uri
 import org.videolan.libvlc.LibVLC
 import org.videolan.libvlc.Media
 import org.videolan.libvlc.MediaPlayer
+import org.videolan.libvlc.interfaces.IMedia
 import org.videolan.libvlc.util.VLCVideoLayout
 import kotlin.math.roundToInt
 
@@ -63,7 +64,6 @@ class TviPlayerEngine(private val context: Context) {
         val vlc = libVlc ?: return
 
         val media = Media(vlc, Uri.parse(url)).apply {
-            // تفعيل فك التشفير العتادي الكامل
             setHWDecoderEnabled(true, true)
             applyVlcEnhancements(this, config)
         }
@@ -103,12 +103,10 @@ class TviPlayerEngine(private val context: Context) {
         }
     }
 
-    // إيقاف البث مؤقتاً عند الخروج للشاشة الرئيسية بدون تدمير المحرك
     fun stopPlayback() {
         mediaPlayer?.stop()
     }
 
-    // استئناف آخر قناة تلقائياً عند العودة للتطبيق
     fun resumePlayback() {
         val url = currentUrl ?: return
         if (mediaPlayer?.isPlaying != true) {
@@ -131,12 +129,11 @@ class TviPlayerEngine(private val context: Context) {
         val mp = mediaPlayer ?: return StreamHudInfo()
         val media = mp.media
 
-        // محاولة القراءة من المسار الحالي، أو البحث الاحتياطي في مسارات البث
-        var videoTrack = mp.currentVideoTrack
+        var videoTrack: IMedia.VideoTrack? = mp.currentVideoTrack
         if ((videoTrack == null || videoTrack.width <= 0) && media != null) {
             for (i in 0 until media.trackCount) {
                 val t = media.getTrack(i)
-                if (t is Media.VideoTrack && t.width > 0) {
+                if (t is IMedia.VideoTrack && t.width > 0) {
                     videoTrack = t
                     break
                 }
@@ -169,7 +166,6 @@ class TviPlayerEngine(private val context: Context) {
             else -> 0
         }
 
-        // حساب تقييم البث من 5 بناءً على الدقة + الفريمات + البيتريت + ثبات الصورة
         val ratingText = if (height > 0 || liveBitrateKbps > 0) {
             var score = 0.0
             score += when (qualityLabel) {
