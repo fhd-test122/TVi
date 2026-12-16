@@ -53,6 +53,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 private const val FAVORITES_CAT_ID = "__FAVORITES__"
+private const val HIDDEN_CAT_ID = "__HIDDEN__"
 
 enum class ActivePanel {
     NONE, CHANNELS, ENHANCEMENT, AUDIO_SYNC, MANAGE_CATEGORIES, MANAGE_AUDIO_CHANNELS, SETTINGS, DIRECT_INPUT
@@ -134,12 +135,14 @@ fun PlayerScreen(
     var channels by remember { mutableStateOf<List<ChannelEntity>>(emptyList()) }
     var channelSearchQuery by remember { mutableStateOf("") }
 
+    // القناة المحددة بالضغط المطول (لإظهار خياري المفضلة أو الإخفاء)
+    var channelActionTarget by remember { mutableStateOf<ChannelEntity?>(null) }
+
     var currentChannelId by remember { mutableStateOf<Int?>(null) }
     var currentChannelName by remember { mutableStateOf("TVi — أضف اشتراكك من الإعدادات") }
     var sortMode by remember { mutableStateOf(repository.getSortMode()) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
 
-    // الصوتيات والمزامنة + القنوات الصوتية الثابتة
     var audioTab by remember { mutableStateOf(AudioSourceTab.INTERNAL) }
     var audioTracks by remember { mutableStateOf<List<AudioTrackOption>>(emptyList()) }
     var externalAudioChannels by remember { mutableStateOf<List<ExternalAudioChannel>>(emptyList()) }
@@ -154,7 +157,6 @@ fun PlayerScreen(
     var hasAutoPlayed by remember { mutableStateOf(false) }
     var lastBackPressTime by remember { mutableStateOf(0L) }
 
-    // حقول الإدخال المباشر
     var inputHost by remember { mutableStateOf("") }
     var inputUser by remember { mutableStateOf("") }
     var inputPass by remember { mutableStateOf("") }
@@ -163,6 +165,7 @@ fun PlayerScreen(
     val rootFocus = remember { FocusRequester() }
     val controlsFocus = remember { FocusRequester() }
     val panelFocus = remember { FocusRequester() }
+    val dialogFocus = remember { FocusRequester() }
     val playingChannelFocus = remember { FocusRequester() }
     val firstChannelFocus = remember { FocusRequester() }
     val lastChannelFocus = remember { FocusRequester() }
@@ -245,24 +248,27 @@ fun PlayerScreen(
         pinnedAudioChannels = dao.getPinnedAudioChannels()
 
         if (selectedCategoryId == null ||
-            (selectedCategoryId != FAVORITES_CAT_ID && visibleCategories.none { it.categoryId == selectedCategoryId })) {
+            (selectedCategoryId != FAVORITES_CAT_ID &&
+                selectedCategoryId != HIDDEN_CAT_ID &&
+                visibleCategories.none { it.categoryId == selectedCategoryId })) {
             selectedCategoryId = visibleCategories.firstOrNull()?.categoryId ?: FAVORITES_CAT_ID
         }
 
-        channels = if (channelSearchQuery.isNotBlank()) {
-            dao.searchChannels(channelSearchQuery.trim())
-        } else if (selectedCategoryId == FAVORITES_CAT_ID) {
-            dao.getFavoriteChannels()
-        } else {
-            val catId = selectedCategoryId
-            if (catId != null) dao.getChannelsByCategory(catId, sortMode) else emptyList()
+        channels = when {
+            channelSearchQuery.isNotBlank() -> dao.searchChannels(channelSearchQuery.trim())
+            selectedCategoryId == FAVORITES_CAT_ID -> dao.getFavoriteChannels()
+            selectedCategoryId == HIDDEN_CAT_ID -> dao.getHiddenChannels()
+            else -> {
+                val catId = selectedCategoryId
+                if (catId != null) dao.getChannelsByCategory(catId, sortMode) else emptyList()
+            }
         }
     }
 
     LaunchedEffect(syncTrigger) {
         loadData()
         if (syncTrigger > 0) showTempMessage("تم تحديث القنوات بنجاح")
-        if (!hasAutoPlayed && channels.isNotEmpty()) {
+        if (!hasAutoPlayed && channels.isNotEmpty() && selectedCategoryId != HIDDEN_CAT_ID) {
             hasAutoPlayed = true
             val lastId = repository.getLastChannelId()
             val idx = channels.indexOfFirst { it.streamId == lastId }.takeIf { it >= 0 } ?: 0
@@ -284,6 +290,13 @@ fun PlayerScreen(
         }
     }
 
+    LaunchedEffect(channelActionTarget) {
+        if (channelActionTarget != null) {
+            delay(80)
+            runCatching { dialogFocus.requestFocus() }
+        }
+    }
+
     LaunchedEffect(activePanel) {
         if (activePanel == ActivePanel.CHANNELS && channels.isNotEmpty()) {
             val playingIdx = channels.indexOfFirst { it.streamId == currentChannelId }.takeIf { it >= 0 } ?: 0
@@ -298,7 +311,9 @@ fun PlayerScreen(
     }
 
     BackHandler(enabled = true) {
-        if (activePanel == ActivePanel.DIRECT_INPUT ||
+        if (channelActionTarget != null) {
+            channelActionTarget = null
+        } else if (activePanel == ActivePanel.DIRECT_INPUT ||
             activePanel == ActivePanel.MANAGE_CATEGORIES ||
             activePanel == ActivePanel.MANAGE_AUDIO_CHANNELS) {
             activePanel = ActivePanel.SETTINGS
@@ -345,7 +360,7 @@ fun PlayerScreen(
                 if (keyEvent.type == KeyEventType.KeyDown && !showControls && activePanel == ActivePanel.NONE) {
                     when (keyEvent.key) {
                         Key.DirectionUp, Key.ChannelUp -> {
-                            if (channels.isNotEmpty()) {
+                            if (channels.isNotEmpty() && selectedCategoryId != HIDDEN_CAT_ID) {
                                 val curIdx = channels.indexOfFirst { it.streamId == currentChannelId }
                                 val nextIdx = if (curIdx <= 0) channels.lastIndex else curIdx - 1
                                 playChannel(channels[nextIdx], nextIdx)
@@ -354,7 +369,7 @@ fun PlayerScreen(
                             true
                         }
                         Key.DirectionDown, Key.ChannelDown -> {
-                            if (channels.isNotEmpty()) {
+                            if (channels.isNotEmpty() && selectedCategoryId != HIDDEN_CAT_ID) {
                                 val curIdx = channels.indexOfFirst { it.streamId == currentChannelId }
                                 val nextIdx = if (curIdx < 0 || curIdx >= channels.lastIndex) 0 else curIdx + 1
                                 playChannel(channels[nextIdx], nextIdx)
@@ -372,7 +387,7 @@ fun PlayerScreen(
                 }
             }
     ) {
-        // 1. سطح عرض الفيديو (Media3 PlayerView عبر SurfaceView لـ 50/60fps)
+        // 1. سطح عرض الفيديو (Media3 PlayerView)
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
@@ -439,7 +454,7 @@ fun PlayerScreen(
             }
         }
 
-        // 4. قائمة القنوات الجانبية (مع البحث + المفضلة + السهم الأيسر للعودة لأول مجموعة)
+        // 4. قائمة القنوات الجانبية (أول مجموعة المفضلة، وآخر مجموعة القنوات المخفية)
         if (activePanel == ActivePanel.CHANNELS) {
             Row(
                 modifier = Modifier
@@ -450,7 +465,7 @@ fun PlayerScreen(
                     .padding(10.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                // عمود المجموعات (السهم الأيسر يقفز لأول مجموعة)
+                // عمود المجموعات
                 Column(modifier = Modifier.weight(0.40f).fillMaxHeight()) {
                     Text("المجموعات (◀ للأولى)", color = Color(0xFF4CC9F0), fontSize = 13.sp)
                     Spacer(Modifier.height(6.dp))
@@ -458,15 +473,16 @@ fun PlayerScreen(
                         state = categoriesListState,
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
+                        // أول مجموعة: القنوات المفضلة
                         item {
                             Button(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .focusRequester(firstCategoryFocus)
                                     .onPreviewKeyEvent { ev ->
-                                        if (ev.type == KeyEventType.KeyDown && ev.key == Key.DirectionUp && visibleCategories.isNotEmpty()) {
+                                        if (ev.type == KeyEventType.KeyDown && ev.key == Key.DirectionUp) {
                                             scope.launch {
-                                                categoriesListState.scrollToItem(visibleCategories.size)
+                                                categoriesListState.scrollToItem(visibleCategories.size + 1)
                                                 delay(70)
                                                 runCatching { lastCategoryFocus.requestFocus() }
                                             }
@@ -480,24 +496,39 @@ fun PlayerScreen(
                                 }
                             ) { Text("★ المفضلة") }
                         }
-                        itemsIndexed(visibleCategories, key = { _, c -> c.categoryId }) { idx, cat ->
-                            val isLastCat = idx == visibleCategories.lastIndex
+
+                        // المجموعات الظاهرة
+                        itemsIndexed(visibleCategories, key = { _, c -> c.categoryId }) { _, cat ->
                             Button(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .then(if (isLastCat) Modifier.focusRequester(lastCategoryFocus) else Modifier)
+                                    .onPreviewKeyEvent { ev ->
+                                        if (ev.type == KeyEventType.KeyDown && ev.key == Key.DirectionLeft) {
+                                            scope.launch {
+                                                categoriesListState.scrollToItem(0)
+                                                delay(70)
+                                                runCatching { firstCategoryFocus.requestFocus() }
+                                            }
+                                            true
+                                        } else false
+                                    },
+                                colors = if (selectedCategoryId == cat.categoryId) playingChannelColors else tvButtonColors,
+                                onClick = {
+                                    channelSearchQuery = ""
+                                    selectedCategoryId = cat.categoryId
+                                }
+                            ) { Text(cat.name, maxLines = 1) }
+                        }
+
+                        // آخر مجموعة: القنوات المخفية لإعادتها في أي وقت
+                        item {
+                            Button(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .focusRequester(lastCategoryFocus)
                                     .onPreviewKeyEvent { ev ->
                                         if (ev.type == KeyEventType.KeyDown) {
-                                            // الضغط على السهم الأيسر يذهب تلقائياً لأول مجموعة
-                                            if (ev.key == Key.DirectionLeft) {
-                                                scope.launch {
-                                                    categoriesListState.scrollToItem(0)
-                                                    delay(70)
-                                                    runCatching { firstCategoryFocus.requestFocus() }
-                                                }
-                                                return@onPreviewKeyEvent true
-                                            }
-                                            if (isLastCat && ev.key == Key.DirectionDown) {
+                                            if (ev.key == Key.DirectionLeft || ev.key == Key.DirectionDown) {
                                                 scope.launch {
                                                     categoriesListState.scrollToItem(0)
                                                     delay(70)
@@ -508,17 +539,17 @@ fun PlayerScreen(
                                         }
                                         false
                                     },
-                                colors = if (selectedCategoryId == cat.categoryId) playingChannelColors else tvButtonColors,
+                                colors = if (selectedCategoryId == HIDDEN_CAT_ID) playingChannelColors else tvButtonColors,
                                 onClick = {
                                     channelSearchQuery = ""
-                                    selectedCategoryId = cat.categoryId
+                                    selectedCategoryId = HIDDEN_CAT_ID
                                 }
-                            ) { Text(cat.name, maxLines = 1) }
+                            ) { Text("القنوات المخفية") }
                         }
                     }
                 }
 
-                // عمود القنوات المرقم + حقل البحث الفوري
+                // عمود القنوات المرقم + البحث
                 Column(modifier = Modifier.weight(0.60f).fillMaxHeight()) {
                     BasicTextField(
                         value = channelSearchQuery,
@@ -542,7 +573,7 @@ fun PlayerScreen(
                         }
                     )
                     Spacer(Modifier.height(6.dp))
-                    Text("القنوات (${channels.size}) — ضغط مطول للمفضلة", color = Color(0xFF80ED99), fontSize = 12.sp)
+                    Text("القنوات (${channels.size}) — ضغط مطول للخيارات", color = Color(0xFF80ED99), fontSize = 12.sp)
                     Spacer(Modifier.height(4.dp))
 
                     LazyColumn(
@@ -583,21 +614,17 @@ fun PlayerScreen(
                                     },
                                 colors = if (isPlaying) playingChannelColors else tvButtonColors,
                                 onClick = {
-                                    playChannel(ch, index)
-                                    activePanel = ActivePanel.NONE
-                                    showControls = false
+                                    if (ch.isHidden) {
+                                        // في قائمة القنوات المخفية، الضغط يفتح خيار إعادتها
+                                        channelActionTarget = ch
+                                    } else {
+                                        playChannel(ch, index)
+                                        activePanel = ActivePanel.NONE
+                                        showControls = false
+                                    }
                                 },
                                 onLongClick = {
-                                    scope.launch {
-                                        val newFav = !ch.isFavorite
-                                        dao.setChannelFavorite(ch.streamId, newFav)
-                                        loadData()
-                                        showTempMessage(
-                                            if (newFav) "تمت إضافة ${ch.name} للمفضلة ★"
-                                            else "تمت إزالة ${ch.name} من المفضلة",
-                                            1800
-                                        )
-                                    }
+                                    channelActionTarget = ch
                                 }
                             ) {
                                 val playMark = if (isPlaying) "▶ " else ""
@@ -610,7 +637,73 @@ fun PlayerScreen(
             }
         }
 
-        // 5. شريط الصوتيات والمزامنة (مسارات القناة + SatFamily M3U + القنوات الصوتية الثابتة)
+        // نافذة خيارات الضغط المطول على القناة (المفضلة / الإخفاء)
+        channelActionTarget?.let { target ->
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0x99000000)),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(
+                    modifier = Modifier
+                        .width(340.dp)
+                        .background(Color(0xFF111827), RoundedCornerShape(12.dp))
+                        .border(1.dp, Color(0xFF4CC9F0), RoundedCornerShape(12.dp))
+                        .padding(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text(target.name, color = Color(0xFF4CC9F0), fontSize = 16.sp, maxLines = 1)
+
+                    Button(
+                        modifier = Modifier.fillMaxWidth().focusRequester(dialogFocus),
+                        colors = tvButtonColors,
+                        onClick = {
+                            scope.launch {
+                                val newFav = !target.isFavorite
+                                dao.setChannelFavorite(target.streamId, newFav)
+                                channelActionTarget = null
+                                loadData()
+                                showTempMessage(
+                                    if (newFav) "تمت الإضافة للمفضلة ★" else "تمت الإزالة من المفضلة",
+                                    1800
+                                )
+                            }
+                        }
+                    ) {
+                        Text(if (target.isFavorite) "إزالة من المفضلة" else "إضافة إلى المفضلة ★")
+                    }
+
+                    Button(
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = tvButtonColors,
+                        onClick = {
+                            scope.launch {
+                                val newHidden = !target.isHidden
+                                dao.setChannelHidden(target.streamId, newHidden)
+                                channelActionTarget = null
+                                loadData()
+                                showTempMessage(
+                                    if (newHidden) "تم إخفاء القناة (تجدها في القنوات المخفية)" else "تمت إعادة إظهار القناة ✓",
+                                    2000
+                                )
+                            }
+                        }
+                    ) {
+                        Text(if (target.isHidden) "إعادة إظهار القناة ✓" else "إخفاء القناة")
+                    }
+
+                    Button(
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = tvButtonColors,
+                        onClick = { channelActionTarget = null }
+                    ) { Text("إلغاء") }
+                }
+            }
+        }
+
+        // 5. شريط الصوتيات والمزامنة
         if (activePanel == ActivePanel.AUDIO_SYNC) {
             Column(
                 modifier = Modifier
@@ -751,7 +844,7 @@ fun PlayerScreen(
             }
         }
 
-        // 6. الشريط الجانبي لرفع الجودة (فلاتر GPU فورية عبر Media3)
+        // 6. الشريط الجانبي لرفع الجودة
         if (activePanel == ActivePanel.ENHANCEMENT) {
             Column(
                 modifier = Modifier
@@ -821,7 +914,7 @@ fun PlayerScreen(
             }
         }
 
-        // 7. إدارة القنوات الصوتية الثابتة (مع بحث لاختيار beIN و Starz وغيرها)
+        // 7. إدارة القنوات الصوتية الثابتة (بحث كامل بدون حد 100)
         if (activePanel == ActivePanel.MANAGE_AUDIO_CHANNELS) {
             Column(
                 modifier = Modifier
@@ -832,7 +925,7 @@ fun PlayerScreen(
                     .padding(14.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text("القنوات الصوتية الثابتة (ابحث وثبّت)", color = Color(0xFF4CC9F0), fontSize = 15.sp)
+                Text("القنوات الصوتية الثابتة (${audioManageResults.size})", color = Color(0xFF4CC9F0), fontSize = 15.sp)
 
                 BasicTextField(
                     value = audioManageQuery,
