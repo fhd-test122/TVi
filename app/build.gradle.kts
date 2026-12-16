@@ -12,8 +12,8 @@ android {
         applicationId = "com.tvi.player"
         minSdk = 24
         targetSdk = 34
-        versionCode = 5
-        versionName = "1.5"
+        versionCode = 6
+        versionName = "2.0"
 
         ndk {
             abiFilters += listOf("armeabi-v7a", "arm64-v8a")
@@ -52,12 +52,11 @@ dependencies {
     implementation("androidx.tv:tv-foundation:1.0.0-alpha10")
     implementation("androidx.tv:tv-material:1.0.0-alpha10")
 
-    // محرك Media3 (ExoPlayer) + فلاتر معالج الرسوميات (GPU Effects)
+    // محرك Media3 (ExoPlayer) الخام بدون فلاتر لأعلى أداء وسلاسة 50/60fps
     val media3Version = "1.3.1"
     implementation("androidx.media3:media3-exoplayer:$media3Version")
     implementation("androidx.media3:media3-exoplayer-hls:$media3Version")
     implementation("androidx.media3:media3-ui:$media3Version")
-    implementation("androidx.media3:media3-effect:$media3Version")
     implementation("androidx.media3:media3-common:$media3Version")
 
     // قاعدة بيانات Room
