@@ -1,5 +1,6 @@
 package com.tvi.player.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.*
@@ -18,6 +19,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.tv.material3.Button
+import androidx.tv.material3.ButtonDefaults
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Text
 import com.tvi.player.player.EnhancementConfig
@@ -30,7 +32,6 @@ import org.videolan.libvlc.util.VLCVideoLayout
 @Composable
 fun PlayerScreen(testStreamUrl: String) {
     val context = LocalContext.current
-    // تهيئة المحرك فورياً قبل إنشاء شاشة العرض لمنع الشاشة السوداء
     val playerEngine = remember {
         TviPlayerEngine(context).apply { init() }
     }
@@ -40,14 +41,43 @@ fun PlayerScreen(testStreamUrl: String) {
     var showHud by remember { mutableStateOf(true) }
     var showControls by remember { mutableStateOf(true) }
     var hudInfo by remember { mutableStateOf(StreamHudInfo()) }
-    val rootFocusRequester = remember { FocusRequester() }
 
-    // إخفاء الأزرار تلقائياً بعد 4 ثوانٍ لتبقى الشاشة نظيفة
-    LaunchedEffect(showControls, showEnhancementPanel) {
-        if (showControls && !showEnhancementPanel) {
-            delay(4000)
+    val rootFocusRequester = remember { FocusRequester() }
+    val controlsFocusRequester = remember { FocusRequester() }
+    val panelFocusRequester = remember { FocusRequester() }
+
+    // ألوان واضحة جداً للريموت: سماوي ساطع عند التحديد، ورمادي داكن عند عدم التحديد
+    val tvButtonColors = ButtonDefaults.colors(
+        containerColor = Color(0xFF1F2937),
+        contentColor = Color.White,
+        focusedContainerColor = Color(0xFF4CC9F0),
+        focusedContentColor = Color.Black
+    )
+
+    // زر الرجوع في الريموت يغلق القوائم بدلاً من إغلاق التطبيق
+    BackHandler(enabled = showEnhancementPanel || showControls) {
+        if (showEnhancementPanel) {
+            showEnhancementPanel = false
+        } else {
             showControls = false
-            rootFocusRequester.requestFocus()
+        }
+    }
+
+    // نقل التركيز تلقائياً لأول زر عند فتح الشريط السفلي أو القائمة الجانبية
+    LaunchedEffect(showControls, showEnhancementPanel) {
+        if (showEnhancementPanel) {
+            delay(100)
+            runCatching { panelFocusRequester.requestFocus() }
+        } else if (showControls) {
+            delay(100)
+            runCatching { controlsFocusRequester.requestFocus() }
+            delay(5000)
+            if (!showEnhancementPanel) {
+                showControls = false
+                runCatching { rootFocusRequester.requestFocus() }
+            }
+        } else {
+            runCatching { rootFocusRequester.requestFocus() }
         }
     }
 
@@ -80,7 +110,7 @@ fun PlayerScreen(testStreamUrl: String) {
                 }
             }
     ) {
-        // 1. سطح عرض الفيديو (LibVLC) مع ربط الشاشة أولاً ثم التشغيل
+        // 1. سطح عرض الفيديو (LibVLC)
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
@@ -91,7 +121,7 @@ fun PlayerScreen(testStreamUrl: String) {
             }
         )
 
-        // 2. شريط معلومات البث الحي (Stream HUD) في الأعلى
+        // 2. شريط معلومات البث الحي (Stream HUD)
         if (showHud) {
             Row(
                 modifier = Modifier
@@ -108,91 +138,121 @@ fun PlayerScreen(testStreamUrl: String) {
             }
         }
 
-        // 3. أزرار التحكم (تظهر عند الضغط بالريموت وتختفي تلقائياً بعد 4 ثوانٍ)
+        // 3. أزرار التحكم السريعة (تختفي بعد 5 ثوانٍ)
         if (showControls && !showEnhancementPanel) {
             Row(
                 modifier = Modifier
                     .align(Alignment.BottomStart)
                     .padding(16.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Button(onClick = { showEnhancementPanel = true }) {
+                Button(
+                    modifier = Modifier.focusRequester(controlsFocusRequester),
+                    colors = tvButtonColors,
+                    onClick = { showEnhancementPanel = true }
+                ) {
                     Text("رفع الجودة")
                 }
-                Button(onClick = { showHud = !showHud }) {
+                Button(
+                    colors = tvButtonColors,
+                    onClick = { showHud = !showHud }
+                ) {
                     Text(if (showHud) "إخفاء HUD" else "إظهار HUD")
                 }
             }
         }
 
-        // 4. الشريط الجانبي لرفع الجودة (24% من عرض الشاشة فوق الصورة مباشرة)
+        // 4. الشريط الجانبي لرفع الجودة (24% من العرض — تعديل فوري بدون إعادة تشغيل الفيديو)
         if (showEnhancementPanel) {
             Column(
                 modifier = Modifier
                     .align(Alignment.CenterEnd)
                     .fillMaxHeight()
-                    .fillMaxWidth(0.24f)
-                    .background(Color(0xCC0D1117))
+                    .fillMaxWidth(0.26f)
+                    .background(Color(0xD90D1117))
                     .padding(14.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Text(text = "رفع الجودة (مباشر)", color = Color(0xFF4CC9F0), fontSize = 16.sp)
 
-                Button(onClick = {
-                    val updated = enhancementConfig.copy(masterEnabled = !enhancementConfig.masterEnabled)
-                    enhancementConfig = updated
-                    playerEngine.reloadWithEnhancement(updated)
-                }) {
-                    Text(if (enhancementConfig.masterEnabled) "الحالة: محسن (اضغط للأصلي)" else "الحالة: أصلي (مطفأ)")
+                // المقارنة الفورية (أصلي / محسن) بدون إعادة تشغيل
+                Button(
+                    modifier = Modifier.fillMaxWidth().focusRequester(panelFocusRequester),
+                    colors = tvButtonColors,
+                    onClick = {
+                        val updated = enhancementConfig.copy(masterEnabled = !enhancementConfig.masterEnabled)
+                        enhancementConfig = updated
+                        playerEngine.applyLiveVisualEnhancement(updated)
+                    }
+                ) {
+                    Text(if (enhancementConfig.masterEnabled) "الحالة: محسن (أصلي؟)" else "الحالة: أصلي (تفعيل؟)")
                 }
 
-                Button(onClick = {
-                    val updated = enhancementConfig.copy(
-                        masterEnabled = true,
-                        deinterlaceYadif2x = !enhancementConfig.deinterlaceYadif2x
-                    )
-                    enhancementConfig = updated
-                    playerEngine.reloadWithEnhancement(updated)
-                }) {
-                    Text("تنعيم 1080i: ${if (enhancementConfig.deinterlaceYadif2x) "مفعل" else "مطفأ"}")
+                // التباين (فوري)
+                Button(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = tvButtonColors,
+                    onClick = {
+                        val next = if (enhancementConfig.contrast >= 1.4f) 1.0f else enhancementConfig.contrast + 0.1f
+                        val updated = enhancementConfig.copy(masterEnabled = true, contrast = next)
+                        enhancementConfig = updated
+                        playerEngine.applyLiveVisualEnhancement(updated)
+                    }
+                ) {
+                    Text("التباين: ${String.format("%.1f", enhancementConfig.contrast)}x")
                 }
 
-                Button(onClick = {
-                    val next = if (enhancementConfig.sharpenLevel >= 1.0f) 0f else enhancementConfig.sharpenLevel + 0.25f
-                    val updated = enhancementConfig.copy(masterEnabled = true, sharpenLevel = next)
-                    enhancementConfig = updated
-                    playerEngine.reloadWithEnhancement(updated)
-                }) {
-                    Text("الحدة: ${(enhancementConfig.sharpenLevel * 100).toInt()}%")
+                // تشبع الألوان (فوري)
+                Button(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = tvButtonColors,
+                    onClick = {
+                        val next = if (enhancementConfig.saturation >= 1.5f) 1.0f else enhancementConfig.saturation + 0.1f
+                        val updated = enhancementConfig.copy(masterEnabled = true, saturation = next)
+                        enhancementConfig = updated
+                        playerEngine.applyLiveVisualEnhancement(updated)
+                    }
+                ) {
+                    Text("الألوان: ${String.format("%.1f", enhancementConfig.saturation)}x")
                 }
 
-                Button(onClick = {
-                    val nextContrast = if (enhancementConfig.contrast >= 1.3f) 1.0f else enhancementConfig.contrast + 0.1f
-                    val updated = enhancementConfig.copy(
-                        masterEnabled = true,
-                        contrast = nextContrast,
-                        saturation = nextContrast
-                    )
-                    enhancementConfig = updated
-                    playerEngine.reloadWithEnhancement(updated)
-                }) {
-                    Text("التباين والألوان: ${String.format("%.1f", enhancementConfig.contrast)}x")
+                // السطوع (فوري)
+                Button(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = tvButtonColors,
+                    onClick = {
+                        val next = if (enhancementConfig.brightness >= 30f) -10f else enhancementConfig.brightness + 10f
+                        val updated = enhancementConfig.copy(masterEnabled = true, brightness = next)
+                        enhancementConfig = updated
+                        playerEngine.applyLiveVisualEnhancement(updated)
+                    }
+                ) {
+                    Text("السطوع: ${enhancementConfig.brightness.toInt()}")
                 }
 
-                Button(onClick = {
-                    val reset = EnhancementConfig()
-                    enhancementConfig = reset
-                    playerEngine.reloadWithEnhancement(reset)
-                }) {
+                // استعادة الافتراضي (فوري)
+                Button(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = tvButtonColors,
+                    onClick = {
+                        val reset = EnhancementConfig()
+                        enhancementConfig = reset
+                        playerEngine.applyLiveVisualEnhancement(reset)
+                    }
+                ) {
                     Text("استعادة الافتراضي")
                 }
 
                 Spacer(modifier = Modifier.weight(1f))
 
-                Button(onClick = {
-                    showEnhancementPanel = false
-                    showControls = false
-                }) {
+                Button(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = tvButtonColors,
+                    onClick = {
+                        showEnhancementPanel = false
+                        showControls = false
+                    }
+                ) {
                     Text("إغلاق القائمة")
                 }
             }
