@@ -37,8 +37,10 @@ import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Text
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
+import com.tvi.player.data.AudioDelayEntity
 import com.tvi.player.data.CategoryEntity
 import com.tvi.player.data.ChannelEntity
+import com.tvi.player.data.ExternalAudioChannel
 import com.tvi.player.data.LocalWebServer
 import com.tvi.player.data.PlaylistRepository
 import com.tvi.player.data.TviDatabase
@@ -50,9 +52,13 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.videolan.libvlc.util.VLCVideoLayout
 
+private const val FAVORITES_CAT_ID = "__FAVORITES__"
+
 enum class ActivePanel {
-    NONE, CHANNELS, ENHANCEMENT, AUDIO_TRACKS, MANAGE_CATEGORIES, SETTINGS, DIRECT_INPUT
+    NONE, CHANNELS, ENHANCEMENT, AUDIO_SYNC, MANAGE_CATEGORIES, SETTINGS, DIRECT_INPUT
 }
+
+enum class AudioSourceTab { INTERNAL, EXTERNAL_M3U, OTHER_CHANNEL }
 
 private fun generateQrBitmap(content: String, size: Int = 260): ImageBitmap? {
     return runCatching {
@@ -91,7 +97,6 @@ fun LiveHudOverlay(
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(text = channelName, color = Color.White, fontSize = 14.sp)
-        // تقييم البث بجانب اسم القناة مباشرة (مثال: ★ 5/4)
         if (hudInfo.ratingText != "--") {
             Text(text = "★ ${hudInfo.ratingText}", color = Color(0xFFFFD166), fontSize = 14.sp)
         }
@@ -131,8 +136,16 @@ fun PlayerScreen(
     var currentChannelName by remember { mutableStateOf("TVi — أضف اشتراكك من الإعدادات") }
     var sortMode by remember { mutableStateOf(repository.getSortMode()) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
+
+    // حالات المرحلة 4: الصوتيات والمزامنة اليدوية
+    var audioTab by remember { mutableStateOf(AudioSourceTab.INTERNAL) }
     var audioTracks by remember { mutableStateOf<List<AudioTrackOption>>(emptyList()) }
     var currentAudioTrackId by remember { mutableStateOf(-1) }
+    var externalAudioChannels by remember { mutableStateOf<List<ExternalAudioChannel>>(emptyList()) }
+    var activeExternalAudioUrl by remember { mutableStateOf<String?>(null) }
+    var activeExternalAudioName by remember { mutableStateOf<String?>(null) }
+    var audioDelayMs by remember { mutableStateOf(0L) }
+
     var hasAutoPlayed by remember { mutableStateOf(false) }
     var lastBackPressTime by remember { mutableStateOf(0L) }
 
@@ -179,11 +192,32 @@ fun PlayerScreen(
     fun playChannel(ch: ChannelEntity, index: Int) {
         currentChannelId = ch.streamId
         currentChannelName = "${index + 1}  ${ch.name}"
+        activeExternalAudioUrl = null
+        activeExternalAudioName = null
+        audioDelayMs = 0L
         repository.saveLastChannel(ch.streamId, selectedCategoryId)
         playerEngine.play(ch.streamUrl, enhancementConfig)
     }
 
-    // إيقاف البث عند الخروج للشاشة الرئيسية، واستئنافه تلقائياً عند العودة بدون الحاجة لفرض إيقاف
+    fun updateAudioDelay(newDelayMs: Long) {
+        audioDelayMs = newDelayMs
+        playerEngine.setAudioDelayMs(newDelayMs)
+        activeExternalAudioUrl?.let { url ->
+            scope.launch { dao.saveAudioDelay(AudioDelayEntity(url, newDelayMs)) }
+        }
+    }
+
+    fun attachExternalAudioSource(name: String, url: String) {
+        scope.launch {
+            val savedDelay = dao.getAudioDelay(url) ?: 0L
+            activeExternalAudioUrl = url
+            activeExternalAudioName = name
+            audioDelayMs = savedDelay
+            playerEngine.attachExternalAudio(url, savedDelay)
+            showTempMessage("تم ربط الصوت: $name (${savedDelay / 1000.0}ث)")
+        }
+    }
+
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
@@ -202,13 +236,25 @@ fun PlayerScreen(
     suspend fun loadData() {
         visibleCategories = dao.getVisibleCategories()
         allCategories = dao.getAllCategories()
-        channels = dao.getChannels(selectedCategoryId, sortMode)
+
+        // اختيار أول مجموعة متاحة تلقائياً بدلاً من "الكل" لمنع الثقل
+        if (selectedCategoryId == null ||
+            (selectedCategoryId != FAVORITES_CAT_ID && visibleCategories.none { it.categoryId == selectedCategoryId })) {
+            selectedCategoryId = visibleCategories.firstOrNull()?.categoryId ?: FAVORITES_CAT_ID
+        }
+
+        channels = if (selectedCategoryId == FAVORITES_CAT_ID) {
+            dao.getFavoriteChannels()
+        } else {
+            val catId = selectedCategoryId
+            if (catId != null) dao.getChannelsByCategory(catId, sortMode) else emptyList()
+        }
     }
 
     LaunchedEffect(syncTrigger) {
         loadData()
         if (syncTrigger > 0) {
-            showTempMessage("تم تحديث القنوات بنجاح (${channels.size} قناة)")
+            showTempMessage("تم تحديث القنوات بنجاح")
         }
         if (!hasAutoPlayed && channels.isNotEmpty()) {
             hasAutoPlayed = true
@@ -222,13 +268,16 @@ fun PlayerScreen(
         loadData()
     }
 
-    // التمرير التلقائي والتركيز على القناة التي تعمل عند فتح قائمة القنوات
     LaunchedEffect(activePanel) {
         if (activePanel == ActivePanel.CHANNELS && channels.isNotEmpty()) {
             val playingIdx = channels.indexOfFirst { it.streamId == currentChannelId }.takeIf { it >= 0 } ?: 0
             channelsListState.scrollToItem(playingIdx)
             delay(120)
             runCatching { playingChannelFocus.requestFocus() }
+        } else if (activePanel == ActivePanel.AUDIO_SYNC) {
+            audioTracks = playerEngine.getAudioTracks()
+            currentAudioTrackId = playerEngine.getCurrentAudioTrackId()
+            externalAudioChannels = repository.fetchExternalAudioChannels()
         }
     }
 
@@ -305,7 +354,7 @@ fun PlayerScreen(
                 }
             }
     ) {
-        // 1. سطح عرض الفيديو (SurfaceView عتادي لسلاسة 50/60fps)
+        // 1. سطح عرض الفيديو
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
@@ -315,7 +364,7 @@ fun PlayerScreen(
             }
         )
 
-        // 2. شريط معلومات البث الحي (HUD) مع التقييم من 5 وجودة SD/HD/FHD/4K
+        // 2. شريط معلومات البث الحي (HUD)
         if (showHud) {
             LiveHudOverlay(
                 channelName = currentChannelName,
@@ -324,7 +373,6 @@ fun PlayerScreen(
             )
         }
 
-        // رسائل التنبيه المؤقتة
         statusMessage?.let { msg ->
             Box(
                 modifier = Modifier
@@ -353,12 +401,8 @@ fun PlayerScreen(
 
                 Button(
                     colors = tvButtonColors,
-                    onClick = {
-                        audioTracks = playerEngine.getAudioTracks()
-                        currentAudioTrackId = playerEngine.getCurrentAudioTrackId()
-                        activePanel = ActivePanel.AUDIO_TRACKS
-                    }
-                ) { Text("صوتيات القناة") }
+                    onClick = { activePanel = ActivePanel.AUDIO_SYNC }
+                ) { Text("الصوتيات والمزامنة") }
 
                 Button(
                     colors = tvButtonColors,
@@ -377,7 +421,7 @@ fun PlayerScreen(
             }
         }
 
-        // 4. قائمة القنوات الجانبية بأسلوب beIN مع التنقل الدائري والتركيز المباشر
+        // 4. قائمة القنوات الجانبية بأسلوب beIN (بدون "الكل" + مع المفضلة بالضغط المطول)
         if (activePanel == ActivePanel.CHANNELS) {
             Row(
                 modifier = Modifier
@@ -388,7 +432,7 @@ fun PlayerScreen(
                     .padding(10.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                // عمود المجموعات مع التنقل الدائري (الأولى <-> الأخيرة)
+                // عمود المجموعات (يبدأ بالمفضلة + التنقل الدائري)
                 Column(modifier = Modifier.weight(0.40f).fillMaxHeight()) {
                     Text("المجموعات", color = Color(0xFF4CC9F0), fontSize = 15.sp)
                     Spacer(Modifier.height(6.dp))
@@ -411,9 +455,9 @@ fun PlayerScreen(
                                             true
                                         } else false
                                     },
-                                colors = if (selectedCategoryId == null) playingChannelColors else tvButtonColors,
-                                onClick = { selectedCategoryId = null }
-                            ) { Text("الكل") }
+                                colors = if (selectedCategoryId == FAVORITES_CAT_ID) playingChannelColors else tvButtonColors,
+                                onClick = { selectedCategoryId = FAVORITES_CAT_ID }
+                            ) { Text("★ المفضلة") }
                         }
                         itemsIndexed(visibleCategories, key = { _, c -> c.categoryId }) { idx, cat ->
                             val isLastCat = idx == visibleCategories.lastIndex
@@ -438,9 +482,9 @@ fun PlayerScreen(
                     }
                 }
 
-                // عمود القنوات المرقم مع التنقل الدائري والتركيز المباشر على أول/آخر قناة
+                // عمود القنوات المرقم (الضغط المطول يضيف/يزيل من المفضلة)
                 Column(modifier = Modifier.weight(0.60f).fillMaxHeight()) {
-                    Text("القنوات (${channels.size})", color = Color(0xFF80ED99), fontSize = 15.sp)
+                    Text("القنوات (${channels.size}) — ضغط مطول للمفضلة", color = Color(0xFF80ED99), fontSize = 13.sp)
                     Spacer(Modifier.height(6.dp))
                     LazyColumn(
                         state = channelsListState,
@@ -483,10 +527,23 @@ fun PlayerScreen(
                                     playChannel(ch, index)
                                     activePanel = ActivePanel.NONE
                                     showControls = false
+                                },
+                                onLongClick = {
+                                    scope.launch {
+                                        val newFav = !ch.isFavorite
+                                        dao.setChannelFavorite(ch.streamId, newFav)
+                                        loadData()
+                                        showTempMessage(
+                                            if (newFav) "تمت إضافة ${ch.name} للمفضلة ★"
+                                            else "تمت إزالة ${ch.name} من المفضلة",
+                                            1800
+                                        )
+                                    }
                                 }
                             ) {
-                                val prefix = if (isPlaying) "▶ " else ""
-                                Text("$prefix${index + 1} | ${ch.name}", maxLines = 1)
+                                val playMark = if (isPlaying) "▶ " else ""
+                                val favMark = if (ch.isFavorite) "★ " else ""
+                                Text("$playMark$favMark${index + 1} | ${ch.name}", maxLines = 1)
                             }
                         }
                     }
@@ -494,36 +551,134 @@ fun PlayerScreen(
             }
         }
 
-        // 5. شريط مسارات الصوت المدمجة في القناة
-        if (activePanel == ActivePanel.AUDIO_TRACKS) {
+        // 5. شريط المرحلة 4: الصوتيات والمزامنة اليدوية (مدمج + SatFamily M3U + قناة أخرى)
+        if (activePanel == ActivePanel.AUDIO_SYNC) {
             Column(
                 modifier = Modifier
                     .align(Alignment.CenterEnd)
                     .fillMaxHeight()
-                    .fillMaxWidth(0.28f)
-                    .background(Color(0xE60D1117))
+                    .fillMaxWidth(0.36f)
+                    .background(Color(0xEB0D1117))
                     .padding(14.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text("مسارات صوت القناة", color = Color(0xFF4CC9F0), fontSize = 16.sp)
-                if (audioTracks.isEmpty()) {
-                    Text("لا توجد مسارات صوتية متاحة حالياً", color = Color.LightGray, fontSize = 14.sp)
-                } else {
-                    LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        itemsIndexed(audioTracks) { idx, track ->
-                            val isSelected = track.id == currentAudioTrackId
-                            Button(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .then(if (idx == 0) Modifier.focusRequester(panelFocus) else Modifier),
-                                colors = if (isSelected) playingChannelColors else tvButtonColors,
-                                onClick = {
-                                    playerEngine.selectAudioTrack(track.id)
-                                    currentAudioTrackId = track.id
-                                    showTempMessage("تم اختيار الصوت: ${track.name}", 1500)
+                Text("الصوتيات والمزامنة", color = Color(0xFF4CC9F0), fontSize = 16.sp)
+
+                // تبويبات مصادر الصوت الثلاثة
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Button(
+                        modifier = Modifier.weight(1f).focusRequester(panelFocus),
+                        colors = if (audioTab == AudioSourceTab.INTERNAL) playingChannelColors else tvButtonColors,
+                        onClick = { audioTab = AudioSourceTab.INTERNAL }
+                    ) { Text("القناة", fontSize = 12.sp) }
+
+                    Button(
+                        modifier = Modifier.weight(1f),
+                        colors = if (audioTab == AudioSourceTab.EXTERNAL_M3U) playingChannelColors else tvButtonColors,
+                        onClick = { audioTab = AudioSourceTab.EXTERNAL_M3U }
+                    ) { Text("SatFamily", fontSize = 12.sp) }
+
+                    Button(
+                        modifier = Modifier.weight(1f),
+                        colors = if (audioTab == AudioSourceTab.OTHER_CHANNEL) playingChannelColors else tvButtonColors,
+                        onClick = { audioTab = AudioSourceTab.OTHER_CHANNEL }
+                    ) { Text("قناة أخرى", fontSize = 12.sp) }
+                }
+
+                // شريط التحكم بتأخير الصوت (يظهر عند اختيار صوت خارجي أو قناة أخرى)
+                if (activeExternalAudioUrl != null) {
+                    val delaySec = audioDelayMs / 1000.0
+                    val sign = if (delaySec > 0) "+" else ""
+                    Text(
+                        text = "المعلق النشط: ${activeExternalAudioName ?: ""}",
+                        color = Color(0xFF80ED99),
+                        fontSize = 13.sp,
+                        maxLines = 1
+                    )
+                    Button(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .onPreviewKeyEvent { ev ->
+                                if (ev.type == KeyEventType.KeyDown) {
+                                    when (ev.key) {
+                                        Key.DirectionRight -> { updateAudioDelay(audioDelayMs + 250); true }
+                                        Key.DirectionLeft -> { updateAudioDelay(audioDelayMs - 250); true }
+                                        else -> false
+                                    }
+                                } else false
+                            },
+                        colors = tvButtonColors,
+                        onClick = { updateAudioDelay(0L) }
+                    ) {
+                        Text("التأخير (يمين/يسار 0.25ث):  ◀  $sign${String.format("%.2f", delaySec)}ث  ▶")
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Button(modifier = Modifier.weight(1f), colors = tvButtonColors, onClick = { updateAudioDelay(audioDelayMs - 5000) }) { Text("-5ث", fontSize = 12.sp) }
+                        Button(modifier = Modifier.weight(1f), colors = tvButtonColors, onClick = { updateAudioDelay(audioDelayMs - 1000) }) { Text("-1ث", fontSize = 12.sp) }
+                        Button(modifier = Modifier.weight(1f), colors = tvButtonColors, onClick = { updateAudioDelay(audioDelayMs + 1000) }) { Text("+1ث", fontSize = 12.sp) }
+                        Button(modifier = Modifier.weight(1f), colors = tvButtonColors, onClick = { updateAudioDelay(audioDelayMs + 5000) }) { Text("+5ث", fontSize = 12.sp) }
+                    }
+
+                    Button(
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = tvButtonColors,
+                        onClick = {
+                            activeExternalAudioUrl = null
+                            activeExternalAudioName = null
+                            audioDelayMs = 0L
+                            playerEngine.resetToOriginalAudio()
+                            showTempMessage("تم الرجوع للصوت الأصلي")
+                        }
+                    ) { Text("العودة للصوت الأصلي") }
+                }
+
+                // قائمة المصادر حسب التبويب المختار
+                LazyColumn(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    when (audioTab) {
+                        AudioSourceTab.INTERNAL -> {
+                            if (audioTracks.isEmpty()) {
+                                item { Text("لا توجد مسارات صوتية إضافية في هذه القناة", color = Color.LightGray, fontSize = 13.sp) }
+                            } else {
+                                itemsIndexed(audioTracks) { _, track ->
+                                    val isSelected = track.id == currentAudioTrackId && activeExternalAudioUrl == null
+                                    Button(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        colors = if (isSelected) playingChannelColors else tvButtonColors,
+                                        onClick = {
+                                            playerEngine.selectAudioTrack(track.id)
+                                            currentAudioTrackId = track.id
+                                            showTempMessage("تم اختيار: ${track.name}", 1500)
+                                        }
+                                    ) { Text(if (isSelected) "✓ ${track.name}" else track.name, maxLines = 1) }
                                 }
-                            ) {
-                                Text(if (isSelected) "✓ ${track.name}" else track.name, maxLines = 1)
+                            }
+                        }
+                        AudioSourceTab.EXTERNAL_M3U -> {
+                            if (externalAudioChannels.isEmpty()) {
+                                item { Text("أضف رابط M3U للصوتيات من الإعدادات (عبر الجوال) ليظهر هنا.", color = Color.LightGray, fontSize = 13.sp) }
+                            } else {
+                                itemsIndexed(externalAudioChannels) { _, ext ->
+                                    val isSelected = ext.url == activeExternalAudioUrl
+                                    Button(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        colors = if (isSelected) playingChannelColors else tvButtonColors,
+                                        onClick = { attachExternalAudioSource(ext.name, ext.url) }
+                                    ) { Text(if (isSelected) "✓ ${ext.name}" else ext.name, maxLines = 1) }
+                                }
+                            }
+                        }
+                        AudioSourceTab.OTHER_CHANNEL -> {
+                            itemsIndexed(channels, key = { _, c -> c.streamId }) { _, ch ->
+                                val isSelected = ch.streamUrl == activeExternalAudioUrl
+                                Button(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    colors = if (isSelected) playingChannelColors else tvButtonColors,
+                                    onClick = { attachExternalAudioSource(ch.name, ch.streamUrl) }
+                                ) { Text(if (isSelected) "✓ ${ch.name}" else ch.name, maxLines = 1) }
                             }
                         }
                     }
@@ -531,7 +686,7 @@ fun PlayerScreen(
             }
         }
 
-        // 6. الشريط الجانبي لرفع الجودة (مدمج مع محرك VLC بدون التأثير على سلاسة 50/60fps)
+        // 6. الشريط الجانبي لرفع الجودة (تغيير فوري مباشر بدون زر تطبيق)
         if (activePanel == ActivePanel.ENHANCEMENT) {
             Column(
                 modifier = Modifier
@@ -542,16 +697,16 @@ fun PlayerScreen(
                     .padding(14.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text("رفع الجودة (يمين/يسار للتعديل)", color = Color(0xFF4CC9F0), fontSize = 15.sp)
+                Text("رفع الجودة (مباشر — يمين/يسار)", color = Color(0xFF4CC9F0), fontSize = 15.sp)
 
                 Button(
                     modifier = Modifier.fillMaxWidth().focusRequester(panelFocus),
-                    colors = tvButtonColors,
+                    colors = if (enhancementConfig.masterEnabled) playingChannelColors else tvButtonColors,
                     onClick = {
                         enhancementConfig = enhancementConfig.copy(masterEnabled = !enhancementConfig.masterEnabled)
-                        playerEngine.applyEnhancements(enhancementConfig)
+                        playerEngine.applyLiveVisualEnhancement(enhancementConfig)
                     }
-                ) { Text(if (enhancementConfig.masterEnabled) "الحالة: محسن (اضغط للأصلي)" else "الحالة: أصلي (مطفأ)") }
+                ) { Text(if (enhancementConfig.masterEnabled) "الحالة: محسن (اضغط للأصلي)" else "الحالة: أصلي (اضغط للتفعيل)") }
 
                 @Composable
                 fun stepButton(label: String, value: Int, onUpdate: (Int) -> Unit) {
@@ -575,40 +730,31 @@ fun PlayerScreen(
 
                 stepButton("التباين", enhancementConfig.contrastStep) { v ->
                     enhancementConfig = enhancementConfig.copy(masterEnabled = true, contrastStep = v)
+                    playerEngine.applyLiveVisualEnhancement(enhancementConfig)
                 }
                 stepButton("الألوان", enhancementConfig.saturationStep) { v ->
                     enhancementConfig = enhancementConfig.copy(masterEnabled = true, saturationStep = v)
+                    playerEngine.applyLiveVisualEnhancement(enhancementConfig)
                 }
                 stepButton("السطوع", enhancementConfig.brightnessStep) { v ->
                     enhancementConfig = enhancementConfig.copy(masterEnabled = true, brightnessStep = v)
+                    playerEngine.applyLiveVisualEnhancement(enhancementConfig)
                 }
-                stepButton("الظلال (Gamma)", enhancementConfig.gammaStep) { v ->
-                    enhancementConfig = enhancementConfig.copy(masterEnabled = true, gammaStep = v)
+                stepButton("حرارة اللون", enhancementConfig.warmthStep) { v ->
+                    enhancementConfig = enhancementConfig.copy(masterEnabled = true, warmthStep = v)
+                    playerEngine.applyLiveVisualEnhancement(enhancementConfig)
                 }
-
-                Button(
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = tvButtonColors,
-                    onClick = {
-                        enhancementConfig = enhancementConfig.copy(
-                            masterEnabled = true,
-                            deinterlaceYadif2x = !enhancementConfig.deinterlaceYadif2x
-                        )
-                    }
-                ) { Text("تنعيم 1080i: ${if (enhancementConfig.deinterlaceYadif2x) "مفعل" else "مطفأ"}") }
-
-                Button(
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = playingChannelColors,
-                    onClick = { playerEngine.applyEnhancements(enhancementConfig) }
-                ) { Text("تطبيق التعديلات على البث") }
+                stepButton("الظلال", enhancementConfig.shadowStep) { v ->
+                    enhancementConfig = enhancementConfig.copy(masterEnabled = true, shadowStep = v)
+                    playerEngine.applyLiveVisualEnhancement(enhancementConfig)
+                }
 
                 Button(
                     modifier = Modifier.fillMaxWidth(),
                     colors = tvButtonColors,
                     onClick = {
                         enhancementConfig = EnhancementConfig()
-                        playerEngine.applyEnhancements(enhancementConfig)
+                        playerEngine.applyLiveVisualEnhancement(enhancementConfig)
                     }
                 ) { Text("استعادة الافتراضي") }
             }
