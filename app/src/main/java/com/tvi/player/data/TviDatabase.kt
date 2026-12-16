@@ -13,7 +13,7 @@ data class CategoryEntity(
 
 @Entity(
     tableName = "channels",
-    indices = [Index("categoryId"), Index("name"), Index("isHidden")]
+    indices = [Index("categoryId"), Index("name"), Index("isHidden"), Index("isFavorite")]
 )
 data class ChannelEntity(
     @PrimaryKey val streamId: Int,
@@ -22,7 +22,14 @@ data class ChannelEntity(
     val categoryId: String,
     val serverOrder: Int,
     val manualOrder: Int = 0,
-    val isHidden: Boolean = false
+    val isHidden: Boolean = false,
+    val isFavorite: Boolean = false
+)
+
+@Entity(tableName = "audio_delay_memory")
+data class AudioDelayEntity(
+    @PrimaryKey val audioUrl: String,
+    val delayMs: Long
 )
 
 @Dao
@@ -47,18 +54,20 @@ interface TviDao {
 
     @Query("""
         SELECT * FROM channels
-        WHERE isHidden = 0
-        AND (:categoryId IS NULL OR categoryId = :categoryId)
+        WHERE isHidden = 0 AND categoryId = :categoryId
         ORDER BY
             CASE WHEN :sortMode = 'AUTO' THEN serverOrder END ASC,
             CASE WHEN :sortMode = 'ALPHA' THEN name END ASC,
             CASE WHEN :sortMode = 'MANUAL' THEN manualOrder END ASC
         LIMIT 500
     """)
-    suspend fun getChannels(categoryId: String?, sortMode: String): List<ChannelEntity>
+    suspend fun getChannelsByCategory(categoryId: String, sortMode: String): List<ChannelEntity>
 
-    @Query("SELECT COUNT(*) FROM channels")
-    suspend fun getTotalChannelsCount(): Int
+    @Query("SELECT * FROM channels WHERE isFavorite = 1 AND isHidden = 0 ORDER BY name ASC")
+    suspend fun getFavoriteChannels(): List<ChannelEntity>
+
+    @Query("UPDATE channels SET isFavorite = :favorite WHERE streamId = :streamId")
+    suspend fun setChannelFavorite(streamId: Int, favorite: Boolean)
 
     @Query("UPDATE categories SET isHidden = :hidden WHERE categoryId = :categoryId")
     suspend fun setCategoryHidden(categoryId: String, hidden: Boolean)
@@ -66,11 +75,18 @@ interface TviDao {
     @Query("UPDATE channels SET isHidden = :hidden WHERE streamId = :streamId")
     suspend fun setChannelHidden(streamId: Int, hidden: Boolean)
 
-    @Query("UPDATE channels SET manualOrder = :newOrder WHERE streamId = :streamId")
-    suspend fun updateManualOrder(streamId: Int, newOrder: Int)
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun saveAudioDelay(entity: AudioDelayEntity)
+
+    @Query("SELECT delayMs FROM audio_delay_memory WHERE audioUrl = :audioUrl")
+    suspend fun getAudioDelay(audioUrl: String): Long?
 }
 
-@Database(entities = [CategoryEntity::class, ChannelEntity::class], version = 1, exportSchema = false)
+@Database(
+    entities = [CategoryEntity::class, ChannelEntity::class, AudioDelayEntity::class],
+    version = 2,
+    exportSchema = false
+)
 abstract class TviDatabase : RoomDatabase() {
     abstract fun dao(): TviDao
 
@@ -84,7 +100,10 @@ abstract class TviDatabase : RoomDatabase() {
                     context.applicationContext,
                     TviDatabase::class.java,
                     "tvi_database.db"
-                ).build().also { INSTANCE = it }
+                )
+                    .fallbackToDestructiveMigration()
+                    .build()
+                    .also { INSTANCE = it }
             }
         }
     }
