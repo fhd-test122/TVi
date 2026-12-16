@@ -46,7 +46,6 @@ import com.tvi.player.data.LocalWebServer
 import com.tvi.player.data.PlaylistRepository
 import com.tvi.player.data.TviDatabase
 import com.tvi.player.player.AudioTrackOption
-import com.tvi.player.player.EnhancementConfig
 import com.tvi.player.player.StreamHudInfo
 import com.tvi.player.player.TviPlayerEngine
 import kotlinx.coroutines.delay
@@ -56,7 +55,7 @@ private const val FAVORITES_CAT_ID = "__FAVORITES__"
 private const val HIDDEN_CAT_ID = "__HIDDEN__"
 
 enum class ActivePanel {
-    NONE, CHANNELS, PICTURE_ADJUST, AUDIO_SYNC, MANAGE_CATEGORIES, MANAGE_AUDIO_CHANNELS, SETTINGS, DIRECT_INPUT
+    NONE, CHANNELS, AUDIO_SYNC, MANAGE_CATEGORIES, MANAGE_AUDIO_CHANNELS, SETTINGS, DIRECT_INPUT
 }
 
 enum class AudioSourceTab { INTERNAL, EXTERNAL_M3U, PINNED_CHANNELS }
@@ -103,11 +102,6 @@ fun LiveHudOverlay(
         }
         Text(text = hudInfo.qualityLabel, color = Color(0xFF4CC9F0), fontSize = 14.sp)
         Text(text = hudInfo.fps, color = Color(0xFF80ED99), fontSize = 14.sp)
-        Text(
-            text = if (hudInfo.bitrateKbps > 0) "${hudInfo.bitrateKbps} kbps" else "-- kbps",
-            color = Color.LightGray,
-            fontSize = 14.sp
-        )
     }
 }
 
@@ -127,7 +121,6 @@ fun PlayerScreen(
     var activePanel by remember { mutableStateOf(ActivePanel.NONE) }
     var showControls by remember { mutableStateOf(false) }
     var showHud by remember { mutableStateOf(true) }
-    var enhancementConfig by remember { mutableStateOf(EnhancementConfig()) }
 
     var visibleCategories by remember { mutableStateOf<List<CategoryEntity>>(emptyList()) }
     var allCategories by remember { mutableStateOf<List<CategoryEntity>>(emptyList()) }
@@ -141,6 +134,7 @@ fun PlayerScreen(
     var sortMode by remember { mutableStateOf(repository.getSortMode()) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
 
+    // الصوتيات والمزامنة + الوزن التلقائي
     var audioTab by remember { mutableStateOf(AudioSourceTab.INTERNAL) }
     var audioTracks by remember { mutableStateOf<List<AudioTrackOption>>(emptyList()) }
     var externalAudioChannels by remember { mutableStateOf<List<ExternalAudioChannel>>(emptyList()) }
@@ -151,6 +145,8 @@ fun PlayerScreen(
     var activeExternalAudioUrl by remember { mutableStateOf<String?>(null) }
     var activeExternalAudioName by remember { mutableStateOf<String?>(null) }
     var audioDelayMs by remember { mutableStateOf(0L) }
+    var isAutoSyncing by remember { mutableStateOf(false) }
+    var autoSyncInfo by remember { mutableStateOf<String?>(null) }
 
     var hasAutoPlayed by remember { mutableStateOf(false) }
     var lastBackPressTime by remember { mutableStateOf(0L) }
@@ -200,9 +196,10 @@ fun PlayerScreen(
         currentChannelName = "${index + 1}  ${ch.name}"
         activeExternalAudioUrl = null
         activeExternalAudioName = null
+        autoSyncInfo = null
         audioDelayMs = 0L
         repository.saveLastChannel(ch.streamId, selectedCategoryId)
-        playerEngine.play(ch.streamUrl, enhancementConfig)
+        playerEngine.play(ch.streamUrl)
     }
 
     fun updateAudioDelay(newDelayMs: Long) {
@@ -219,6 +216,7 @@ fun PlayerScreen(
             val savedDelay = dao.getAudioDelay(url) ?: 0L
             activeExternalAudioUrl = url
             activeExternalAudioName = name
+            autoSyncInfo = null
             audioDelayMs = savedDelay
             playerEngine.attachExternalAudio(url, savedDelay)
             showTempMessage("تم ربط الصوت: $name (${savedDelay / 1000.0}ث)")
@@ -385,7 +383,7 @@ fun PlayerScreen(
                 }
             }
     ) {
-        // 1. سطح عرض الفيديو
+        // 1. سطح عرض الفيديو الخام (أقصى فريمات وثبات)
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
@@ -395,7 +393,7 @@ fun PlayerScreen(
             }
         )
 
-        // 2. شريط معلومات البث الحي (HUD)
+        // 2. شريط معلومات البث الحي (HUD بدون بيتريت)
         if (showHud) {
             LiveHudOverlay(
                 channelName = currentChannelName,
@@ -416,7 +414,7 @@ fun PlayerScreen(
             }
         }
 
-        // 3. الشريط السفلي السريع
+        // 3. الشريط السفلي السريع (نظيف بدون تعديل الصورة أو أبعاد الشاشة)
         if (showControls && activePanel == ActivePanel.NONE) {
             Row(
                 modifier = Modifier
@@ -434,11 +432,6 @@ fun PlayerScreen(
                     colors = tvButtonColors,
                     onClick = { activePanel = ActivePanel.AUDIO_SYNC }
                 ) { Text("الصوتيات والمزامنة") }
-
-                Button(
-                    colors = tvButtonColors,
-                    onClick = { activePanel = ActivePanel.PICTURE_ADJUST }
-                ) { Text("تعديل الصورة") }
 
                 Button(
                     colors = tvButtonColors,
@@ -689,13 +682,13 @@ fun PlayerScreen(
             }
         }
 
-        // 5. شريط الصوتيات والمزامنة
+        // 5. شريط الصوتيات والمزامنة + الوزن التلقائي (Auto-Sync)
         if (activePanel == ActivePanel.AUDIO_SYNC) {
             Column(
                 modifier = Modifier
                     .align(Alignment.CenterEnd)
                     .fillMaxHeight()
-                    .fillMaxWidth(0.36f)
+                    .fillMaxWidth(0.38f)
                     .background(Color(0xEB0D1117))
                     .padding(14.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -730,6 +723,35 @@ fun PlayerScreen(
                         fontSize = 13.sp,
                         maxLines = 1
                     )
+
+                    // زر الوزن التلقائي (Auto-Sync)
+                    Button(
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = playingChannelColors,
+                        onClick = {
+                            if (!isAutoSyncing) {
+                                isAutoSyncing = true
+                                autoSyncInfo = "جاري تحليل صوت الملعب (10 ثوانٍ)..."
+                                scope.launch {
+                                    val result = playerEngine.runAutoSync(audioDelayMs)
+                                    isAutoSyncing = false
+                                    if (result.success) {
+                                        updateAudioDelay(result.detectedDelayMs)
+                                        autoSyncInfo = "تم الوزن: +${String.format("%.2f", result.detectedDelayMs / 1000.0)}ث (ثقة ${result.confidenceOutOf10}/10)"
+                                    } else {
+                                        autoSyncInfo = "لم يتم العثور على تطابق كافٍ — جرب مرة أخرى أو اضبط يدوياً"
+                                    }
+                                }
+                            }
+                        }
+                    ) {
+                        Text(if (isAutoSyncing) "جاري الوزن التلقائي..." else "وزن تلقائي (Auto-Sync)")
+                    }
+
+                    autoSyncInfo?.let { info ->
+                        Text(text = info, color = Color(0xFFFFD166), fontSize = 12.sp)
+                    }
+
                     Button(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -761,6 +783,7 @@ fun PlayerScreen(
                         onClick = {
                             activeExternalAudioUrl = null
                             activeExternalAudioName = null
+                            autoSyncInfo = null
                             audioDelayMs = 0L
                             playerEngine.resetToOriginalAudio()
                             showTempMessage("تم الرجوع للصوت الأصلي")
@@ -830,77 +853,7 @@ fun PlayerScreen(
             }
         }
 
-        // 6. الشريط الجانبي لتعديل الصورة (تغيير فوري مباشر عبر GPU RgbMatrix)
-        if (activePanel == ActivePanel.PICTURE_ADJUST) {
-            Column(
-                modifier = Modifier
-                    .align(Alignment.CenterEnd)
-                    .fillMaxHeight()
-                    .fillMaxWidth(0.28f)
-                    .background(Color(0xD90D1117))
-                    .padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Text("تعديل الصورة (مباشر)", color = Color(0xFF4CC9F0), fontSize = 15.sp)
-
-                Button(
-                    modifier = Modifier.fillMaxWidth().focusRequester(panelFocus),
-                    colors = if (enhancementConfig.masterEnabled) playingChannelColors else tvButtonColors,
-                    onClick = {
-                        enhancementConfig = enhancementConfig.copy(masterEnabled = !enhancementConfig.masterEnabled)
-                        playerEngine.applyPictureAdjustments(enhancementConfig)
-                    }
-                ) { Text(if (enhancementConfig.masterEnabled) "الحالة: معدّل (اضغط للأصلي)" else "الحالة: أصلي (اضغط للتفعيل)") }
-
-                @Composable
-                fun stepButton(label: String, value: Int, onUpdate: (Int) -> Unit) {
-                    val sign = if (value > 0) "+$value" else "$value"
-                    Button(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .onPreviewKeyEvent { ev ->
-                                if (ev.type == KeyEventType.KeyDown) {
-                                    when (ev.key) {
-                                        Key.DirectionRight -> { if (value < 5) onUpdate(value + 1); true }
-                                        Key.DirectionLeft -> { if (value > -5) onUpdate(value - 1); true }
-                                        else -> false
-                                    }
-                                } else false
-                            },
-                        colors = tvButtonColors,
-                        onClick = { onUpdate(if (value >= 5) -5 else value + 1) }
-                    ) { Text("$label:  ◀  $sign  ▶") }
-                }
-
-                stepButton("التباين", enhancementConfig.contrastStep) { v ->
-                    enhancementConfig = enhancementConfig.copy(masterEnabled = true, contrastStep = v)
-                    playerEngine.applyPictureAdjustments(enhancementConfig)
-                }
-                stepButton("الألوان", enhancementConfig.saturationStep) { v ->
-                    enhancementConfig = enhancementConfig.copy(masterEnabled = true, saturationStep = v)
-                    playerEngine.applyPictureAdjustments(enhancementConfig)
-                }
-                stepButton("السطوع", enhancementConfig.brightnessStep) { v ->
-                    enhancementConfig = enhancementConfig.copy(masterEnabled = true, brightnessStep = v)
-                    playerEngine.applyPictureAdjustments(enhancementConfig)
-                }
-                stepButton("حرارة اللون", enhancementConfig.warmthStep) { v ->
-                    enhancementConfig = enhancementConfig.copy(masterEnabled = true, warmthStep = v)
-                    playerEngine.applyPictureAdjustments(enhancementConfig)
-                }
-
-                Button(
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = tvButtonColors,
-                    onClick = {
-                        enhancementConfig = EnhancementConfig()
-                        playerEngine.applyPictureAdjustments(enhancementConfig)
-                    }
-                ) { Text("استعادة الافتراضي") }
-            }
-        }
-
-        // 7. إدارة القنوات الصوتية الثابتة
+        // 6. إدارة القنوات الصوتية الثابتة
         if (activePanel == ActivePanel.MANAGE_AUDIO_CHANNELS) {
             Column(
                 modifier = Modifier
@@ -959,7 +912,7 @@ fun PlayerScreen(
             }
         }
 
-        // 8. إدارة المجموعات (✓ ظاهرة / X مخفية)
+        // 7. إدارة المجموعات (✓ ظاهرة / X مخفية)
         if (activePanel == ActivePanel.MANAGE_CATEGORIES) {
             Column(
                 modifier = Modifier
@@ -991,7 +944,7 @@ fun PlayerScreen(
             }
         }
 
-        // 9. شاشة الإدخال المباشر للاشتراك داخل التطبيق
+        // 8. شاشة الإدخال المباشر للاشتراك داخل التطبيق
         if (activePanel == ActivePanel.DIRECT_INPUT) {
             Column(
                 modifier = Modifier
@@ -1058,7 +1011,7 @@ fun PlayerScreen(
             }
         }
 
-        // 10. شريط الإعدادات والاشتراك
+        // 9. شريط الإعدادات والاشتراك + النسخ الاحتياطي عبر QR
         if (activePanel == ActivePanel.SETTINGS) {
             val ip = remember { LocalWebServer.getLocalIpAddress() }
             val setupUrl = "http://$ip:8080"
@@ -1074,7 +1027,7 @@ fun PlayerScreen(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                Text("الإعدادات والاشتراك", color = Color(0xFF4CC9F0), fontSize = 16.sp)
+                Text("الإعدادات والنسخ الاحتياطي", color = Color(0xFF4CC9F0), fontSize = 16.sp)
 
                 if (qrBitmap != null) {
                     Image(
