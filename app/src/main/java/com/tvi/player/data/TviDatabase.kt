@@ -13,7 +13,13 @@ data class CategoryEntity(
 
 @Entity(
     tableName = "channels",
-    indices = [Index("categoryId"), Index("name"), Index("isHidden"), Index("isFavorite")]
+    indices = [
+        Index("categoryId"),
+        Index("name"),
+        Index("isHidden"),
+        Index("isFavorite"),
+        Index("isPinnedAudio")
+    ]
 )
 data class ChannelEntity(
     @PrimaryKey val streamId: Int,
@@ -23,7 +29,8 @@ data class ChannelEntity(
     val serverOrder: Int,
     val manualOrder: Int = 0,
     val isHidden: Boolean = false,
-    val isFavorite: Boolean = false
+    val isFavorite: Boolean = false,
+    val isPinnedAudio: Boolean = false
 )
 
 @Entity(tableName = "audio_delay_memory")
@@ -46,34 +53,53 @@ interface TviDao {
     @Query("DELETE FROM channels")
     suspend fun clearChannels()
 
-    @Query("SELECT * FROM categories WHERE isHidden = 0 ORDER BY serverOrder ASC")
-    suspend fun getVisibleCategories(): List<CategoryEntity>
+    // دعم الترتيب الأبجدي أو التلقائي للمجموعات
+    @Query("""
+        SELECT * FROM categories
+        WHERE isHidden = 0
+        ORDER BY
+            CASE WHEN :sortMode = 'ALPHA' THEN name END COLLATE NOCASE ASC,
+            serverOrder ASC
+    """)
+    suspend fun getVisibleCategories(sortMode: String): List<CategoryEntity>
 
     @Query("SELECT * FROM categories ORDER BY serverOrder ASC")
     suspend fun getAllCategories(): List<CategoryEntity>
 
-    // تمت إزالة حد 500 قناة لعرض كامل قنوات المجموعة
+    // دعم الترتيب الأبجدي أو اليدوي أو التلقائي للقنوات بدون حد 500
     @Query("""
         SELECT * FROM channels
         WHERE isHidden = 0 AND categoryId = :categoryId
         ORDER BY
-            CASE WHEN :sortMode = 'AUTO' THEN serverOrder END ASC,
-            CASE WHEN :sortMode = 'ALPHA' THEN name END ASC,
-            CASE WHEN :sortMode = 'MANUAL' THEN manualOrder END ASC
+            CASE WHEN :sortMode = 'ALPHA' THEN name END COLLATE NOCASE ASC,
+            CASE WHEN :sortMode = 'MANUAL' THEN manualOrder END ASC,
+            serverOrder ASC
     """)
     suspend fun getChannelsByCategory(categoryId: String, sortMode: String): List<ChannelEntity>
 
-    @Query("SELECT * FROM channels WHERE isFavorite = 1 AND isHidden = 0 ORDER BY name ASC")
+    // بحث فوري في كامل القنوات
+    @Query("""
+        SELECT * FROM channels
+        WHERE isHidden = 0 AND name LIKE '%' || :query || '%'
+        ORDER BY name COLLATE NOCASE ASC
+        LIMIT 100
+    """)
+    suspend fun searchChannels(query: String): List<ChannelEntity>
+
+    @Query("SELECT * FROM channels WHERE isFavorite = 1 AND isHidden = 0 ORDER BY name COLLATE NOCASE ASC")
     suspend fun getFavoriteChannels(): List<ChannelEntity>
+
+    @Query("SELECT * FROM channels WHERE isPinnedAudio = 1 ORDER BY name COLLATE NOCASE ASC")
+    suspend fun getPinnedAudioChannels(): List<ChannelEntity>
 
     @Query("UPDATE channels SET isFavorite = :favorite WHERE streamId = :streamId")
     suspend fun setChannelFavorite(streamId: Int, favorite: Boolean)
 
+    @Query("UPDATE channels SET isPinnedAudio = :pinned WHERE streamId = :streamId")
+    suspend fun setChannelPinnedAudio(streamId: Int, pinned: Boolean)
+
     @Query("UPDATE categories SET isHidden = :hidden WHERE categoryId = :categoryId")
     suspend fun setCategoryHidden(categoryId: String, hidden: Boolean)
-
-    @Query("UPDATE channels SET isHidden = :hidden WHERE streamId = :streamId")
-    suspend fun setChannelHidden(streamId: Int, hidden: Boolean)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun saveAudioDelay(entity: AudioDelayEntity)
@@ -84,7 +110,7 @@ interface TviDao {
 
 @Database(
     entities = [CategoryEntity::class, ChannelEntity::class, AudioDelayEntity::class],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class TviDatabase : RoomDatabase() {
