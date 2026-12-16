@@ -12,8 +12,8 @@ android {
         applicationId = "com.tvi.player"
         minSdk = 24
         targetSdk = 34
-        versionCode = 4
-        versionName = "1.4"
+        versionCode = 5
+        versionName = "1.5"
 
         ndk {
             abiFilters += listOf("armeabi-v7a", "arm64-v8a")
@@ -52,8 +52,13 @@ dependencies {
     implementation("androidx.tv:tv-foundation:1.0.0-alpha10")
     implementation("androidx.tv:tv-material:1.0.0-alpha10")
 
-    // محرك التشغيل LibVLC
-    implementation("org.videolan.android:libvlc-all:3.6.0")
+    // محرك Media3 (ExoPlayer) + فلاتر معالج الرسوميات (GPU Effects)
+    val media3Version = "1.3.1"
+    implementation("androidx.media3:media3-exoplayer:$media3Version")
+    implementation("androidx.media3:media3-exoplayer-hls:$media3Version")
+    implementation("androidx.media3:media3-ui:$media3Version")
+    implementation("androidx.media3:media3-effect:$media3Version")
+    implementation("androidx.media3:media3-common:$media3Version")
 
     // قاعدة بيانات Room
     val roomVersion = "2.6.1"
@@ -61,11 +66,9 @@ dependencies {
     implementation("androidx.room:room-ktx:$roomVersion")
     ksp("androidx.room:room-compiler:$roomVersion")
 
-    // الشبكة + JSON + خادم الإعداد المحلي
+    // الشبكة + JSON + خادم الإعداد المحلي + QR
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.google.code.gson:gson:2.11.0")
     implementation("org.nanohttpd:nanohttpd:2.3.1")
-
-    // توليد رمز QR Code داخل التطبيق
     implementation("com.google.zxing:core:3.5.3")
 }
