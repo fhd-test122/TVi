@@ -1,15 +1,51 @@
 package com.tvi.player.data
 
+import android.content.Context
+import com.google.gson.Gson
 import fi.iki.elonen.NanoHTTPD
+import kotlinx.coroutines.runBlocking
 import java.net.Inet4Address
 import java.net.NetworkInterface
 
+data class TviBackupPayload(
+    val audioM3uUrl: String = "",
+    val sortMode: String = "AUTO",
+    val hiddenCategoryIds: List<String> = emptyList(),
+    val favoriteChannelIds: List<Int> = emptyList(),
+    val hiddenChannelIds: List<Int> = emptyList(),
+    val pinnedAudioIds: List<Int> = emptyList(),
+    val audioDelays: List<AudioDelayEntity> = emptyList()
+)
+
 class LocalWebServer(
+    private val context: Context,
     private val repository: PlaylistRepository,
     private val onDataSaved: () -> Unit
 ) : NanoHTTPD(8080) {
 
+    private val gson = Gson()
+    private val dao = TviDatabase.getInstance(context).dao()
+
     override fun serve(session: IHTTPSession): Response {
+        // تحميل ملف النسخة الاحتياطية (JSON)
+        if (session.uri == "/backup" && session.method == Method.GET) {
+            val backupJson = runBlocking {
+                val payload = TviBackupPayload(
+                    audioM3uUrl = repository.getAudioM3uUrl(),
+                    sortMode = repository.getSortMode(),
+                    hiddenCategoryIds = dao.getHiddenCategoryIds(),
+                    favoriteChannelIds = dao.getFavoriteChannelIds(),
+                    hiddenChannelIds = dao.getHiddenChannelIds(),
+                    pinnedAudioIds = dao.getPinnedAudioIds(),
+                    audioDelays = dao.getAllAudioDelays()
+                )
+                gson.toJson(payload)
+            }
+            val resp = newFixedLengthResponse(Response.Status.OK, "application/json; charset=utf-8", backupJson)
+            resp.addHeader("Content-Disposition", "attachment; filename=\"tvi_backup.json\"")
+            return resp
+        }
+
         if (session.method == Method.POST) {
             val files = HashMap<String, String>()
             runCatching { session.parseBody(files) }
@@ -37,6 +73,24 @@ class LocalWebServer(
                     val audioUrl = params["audio_url"]?.firstOrNull() ?: ""
                     repository.saveAudioM3uUrl(audioUrl)
                 }
+                "restore" -> {
+                    val jsonText = params["backup_json"]?.firstOrNull() ?: ""
+                    if (jsonText.isNotBlank()) {
+                        runCatching {
+                            val payload = gson.fromJson(jsonText, TviBackupPayload::class.java)
+                            repository.saveAudioM3uUrl(payload.audioM3uUrl)
+                            repository.setSortMode(payload.sortMode)
+                            runBlocking {
+                                payload.hiddenCategoryIds.forEach { dao.setCategoryHidden(it, true) }
+                                payload.favoriteChannelIds.forEach { dao.setChannelFavorite(it, true) }
+                                payload.hiddenChannelIds.forEach { dao.setChannelHidden(it, true) }
+                                payload.pinnedAudioIds.forEach { dao.setChannelPinnedAudio(it, true) }
+                                payload.audioDelays.forEach { dao.saveAudioDelay(it) }
+                            }
+                            onDataSaved()
+                        }
+                    }
+                }
             }
             return newFixedLengthResponse(Response.Status.OK, "text/html; charset=utf-8", successHtml())
         }
@@ -51,8 +105,8 @@ class LocalWebServer(
             body{font-family:sans-serif;background:#0d1117;color:#fff;padding:20px;max-width:480px;margin:auto}
             .card{background:#161b22;padding:16px;border-radius:12px;margin-bottom:16px;border:1px solid #30363d}
             h2{color:#4cc9f0;margin-top:0;font-size:18px}
-            input{width:100%;padding:10px;margin:6px 0 12px;border-radius:8px;border:1px solid #30363d;background:#0d1117;color:#fff;box-sizing:border-box}
-            button{width:100%;padding:12px;background:#4cc9f0;color:#000;border:none;border-radius:8px;font-weight:bold;font-size:16px}
+            input,textarea{width:100%;padding:10px;margin:6px 0 12px;border-radius:8px;border:1px solid #30363d;background:#0d1117;color:#fff;box-sizing:border-box}
+            button,a.btn{display:block;text-align:center;text-decoration:none;width:100%;padding:12px;background:#4cc9f0;color:#000;border:none;border-radius:8px;font-weight:bold;font-size:16px;box-sizing:border-box}
         </style></head><body>
         <h1 style="text-align:center;color:#4cc9f0">إعداد مشغل TVi</h1>
 
@@ -84,6 +138,16 @@ class LocalWebServer(
                 <button type="submit">حفظ رابط الصوتيات</button>
             </form>
         </div>
+
+        <div class="card">
+            <h2>4. النسخ الاحتياطي والاستعادة (المفضلة والمخفية والتوقيتات)</h2>
+            <a class="btn" href="/backup" style="margin-bottom:12px;background:#80ed99">تحميل النسخة الاحتياطية (JSON)</a>
+            <form method="POST">
+                <input type="hidden" name="type" value="restore">
+                <textarea name="backup_json" rows="4" placeholder="الصق محتوى ملف tvi_backup.json هنا للاستعادة..."></textarea>
+                <button type="submit">استعادة النسخة الاحتياطية</button>
+            </form>
+        </div>
         </body></html>
     """.trimIndent()
 
@@ -91,7 +155,7 @@ class LocalWebServer(
         <!DOCTYPE html><html lang="ar" dir="rtl"><head><meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0">
         <style>body{font-family:sans-serif;background:#0d1117;color:#80ed99;text-align:center;padding:50px}</style>
-        </head><body><h2>تم الحفظ بنجاح!</h2><p style="color:#fff">تم إرسال البيانات إلى الشاشة وجاري تحديث القنوات.</p>
+        </head><body><h2>تم الحفظ بنجاح!</h2><p style="color:#fff">تم إرسال البيانات إلى الشاشة وتطبيقها فوراً.</p>
         <a href="/" style="color:#4cc9f0">العودة لصفحة الإعدادات</a></body></html>
     """.trimIndent()
 
