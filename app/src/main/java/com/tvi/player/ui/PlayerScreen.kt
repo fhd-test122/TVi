@@ -1,23 +1,31 @@
 package com.tvi.player.ui
 
 import android.app.Activity
+import android.graphics.Bitmap
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -27,6 +35,8 @@ import androidx.tv.material3.Button
 import androidx.tv.material3.ButtonDefaults
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Text
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.qrcode.QRCodeWriter
 import com.tvi.player.data.CategoryEntity
 import com.tvi.player.data.ChannelEntity
 import com.tvi.player.data.LocalWebServer
@@ -40,7 +50,22 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.videolan.libvlc.util.VLCVideoLayout
 
-enum class ActivePanel { NONE, CHANNELS, ENHANCEMENT, AUDIO_TRACKS, MANAGE_CATEGORIES, SETTINGS }
+enum class ActivePanel {
+    NONE, CHANNELS, ENHANCEMENT, AUDIO_TRACKS, MANAGE_CATEGORIES, SETTINGS, DIRECT_INPUT
+}
+
+private fun generateQrBitmap(content: String, size: Int = 260): ImageBitmap? {
+    return runCatching {
+        val bitMatrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, size, size)
+        val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.RGB_565)
+        for (x in 0 until size) {
+            for (y in 0 until size) {
+                bmp.setPixel(x, y, if (bitMatrix[x, y]) android.graphics.Color.BLACK else android.graphics.Color.WHITE)
+            }
+        }
+        bmp.asImageBitmap()
+    }.getOrNull()
+}
 
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
@@ -49,28 +74,32 @@ fun LiveHudOverlay(
     playerEngine: TviPlayerEngine,
     modifier: Modifier = Modifier
 ) {
-    // عزل تحديث الـ HUD في مكون مستقل لمنع ثقل البث وإعادة رسم القوائم كل ثانية
     var hudInfo by remember { mutableStateOf(StreamHudInfo()) }
     LaunchedEffect(Unit) {
         while (true) {
             hudInfo = playerEngine.getLiveHudInfo()
-            delay(1000)
+            delay(1200)
         }
     }
 
     Row(
         modifier = modifier
             .padding(16.dp)
-            .background(Color(0xAA0D1117), RoundedCornerShape(8.dp))
-            .padding(horizontal = 14.dp, vertical = 6.dp),
-        horizontalArrangement = Arrangement.spacedBy(12.dp)
+            .background(Color(0xB30D1117), RoundedCornerShape(8.dp))
+            .padding(horizontal = 14.dp, vertical = 7.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically
     ) {
         Text(text = channelName, color = Color.White, fontSize = 14.sp)
-        Text(text = hudInfo.resolution, color = Color(0xFF4CC9F0), fontSize = 14.sp)
+        // تقييم البث بجانب اسم القناة مباشرة (مثال: ★ 5/4)
+        if (hudInfo.ratingText != "--") {
+            Text(text = "★ ${hudInfo.ratingText}", color = Color(0xFFFFD166), fontSize = 14.sp)
+        }
+        Text(text = hudInfo.qualityLabel, color = Color(0xFF4CC9F0), fontSize = 14.sp)
         Text(text = hudInfo.fps, color = Color(0xFF80ED99), fontSize = 14.sp)
         Text(
             text = if (hudInfo.bitrateKbps > 0) "${hudInfo.bitrateKbps} kbps" else "-- kbps",
-            color = Color(0xFFFFD166),
+            color = Color.LightGray,
             fontSize = 14.sp
         )
     }
@@ -105,14 +134,25 @@ fun PlayerScreen(
     var audioTracks by remember { mutableStateOf<List<AudioTrackOption>>(emptyList()) }
     var currentAudioTrackId by remember { mutableStateOf(-1) }
     var hasAutoPlayed by remember { mutableStateOf(false) }
-
     var lastBackPressTime by remember { mutableStateOf(0L) }
+
+    // حقول الإدخال المباشر داخل التطبيق
+    var inputHost by remember { mutableStateOf("") }
+    var inputUser by remember { mutableStateOf("") }
+    var inputPass by remember { mutableStateOf("") }
+    var inputM3u by remember { mutableStateOf("") }
 
     val rootFocus = remember { FocusRequester() }
     val controlsFocus = remember { FocusRequester() }
     val panelFocus = remember { FocusRequester() }
     val playingChannelFocus = remember { FocusRequester() }
+    val firstChannelFocus = remember { FocusRequester() }
+    val lastChannelFocus = remember { FocusRequester() }
+    val firstCategoryFocus = remember { FocusRequester() }
+    val lastCategoryFocus = remember { FocusRequester() }
+
     val channelsListState = rememberLazyListState()
+    val categoriesListState = rememberLazyListState()
 
     val tvButtonColors = ButtonDefaults.colors(
         containerColor = Color(0xFF1F2937),
@@ -121,7 +161,6 @@ fun PlayerScreen(
         focusedContentColor = Color.Black
     )
 
-    // لون مميز للقناة التي تعمل حالياً
     val playingChannelColors = ButtonDefaults.colors(
         containerColor = Color(0xFF1B4332),
         contentColor = Color(0xFF80ED99),
@@ -144,11 +183,13 @@ fun PlayerScreen(
         playerEngine.play(ch.streamUrl, enhancementConfig)
     }
 
-    // إيقاف البث فوراً عند الخروج للخلفية
+    // إيقاف البث عند الخروج للشاشة الرئيسية، واستئنافه تلقائياً عند العودة بدون الحاجة لفرض إيقاف
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP) {
-                playerEngine.release()
+            when (event) {
+                Lifecycle.Event.ON_STOP -> playerEngine.stopPlayback()
+                Lifecycle.Event.ON_START -> playerEngine.resumePlayback()
+                else -> {}
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -164,13 +205,11 @@ fun PlayerScreen(
         channels = dao.getChannels(selectedCategoryId, sortMode)
     }
 
-    // إنهاء رسالة التحديث تلقائياً عند اكتمال المزامنة
     LaunchedEffect(syncTrigger) {
         loadData()
         if (syncTrigger > 0) {
             showTempMessage("تم تحديث القنوات بنجاح (${channels.size} قناة)")
         }
-        // تشغيل آخر قناة مفتوحة تلقائياً عند فتح التطبيق
         if (!hasAutoPlayed && channels.isNotEmpty()) {
             hasAutoPlayed = true
             val lastId = repository.getLastChannelId()
@@ -184,18 +223,19 @@ fun PlayerScreen(
     }
 
     // التمرير التلقائي والتركيز على القناة التي تعمل عند فتح قائمة القنوات
-    LaunchedEffect(activePanel, channels) {
+    LaunchedEffect(activePanel) {
         if (activePanel == ActivePanel.CHANNELS && channels.isNotEmpty()) {
             val playingIdx = channels.indexOfFirst { it.streamId == currentChannelId }.takeIf { it >= 0 } ?: 0
             channelsListState.scrollToItem(playingIdx)
-            delay(100)
+            delay(120)
             runCatching { playingChannelFocus.requestFocus() }
         }
     }
 
-    // التحكم بزر الرجوع
     BackHandler(enabled = true) {
-        if (activePanel != ActivePanel.NONE) {
+        if (activePanel == ActivePanel.DIRECT_INPUT || activePanel == ActivePanel.MANAGE_CATEGORIES) {
+            activePanel = ActivePanel.SETTINGS
+        } else if (activePanel != ActivePanel.NONE) {
             activePanel = ActivePanel.NONE
         } else if (showControls) {
             showControls = false
@@ -211,7 +251,6 @@ fun PlayerScreen(
         }
     }
 
-    // نقل التركيز وإخفاء الشريط السفلي تلقائياً
     LaunchedEffect(showControls, activePanel) {
         if (activePanel != ActivePanel.NONE && activePanel != ActivePanel.CHANNELS) {
             delay(100)
@@ -238,7 +277,6 @@ fun PlayerScreen(
             .onPreviewKeyEvent { keyEvent ->
                 if (keyEvent.type == KeyEventType.KeyDown && !showControls && activePanel == ActivePanel.NONE) {
                     when (keyEvent.key) {
-                        // تقليب القنوات بالأعلى والأسفل مباشرة مثل الرسيفر
                         Key.DirectionUp, Key.ChannelUp -> {
                             if (channels.isNotEmpty()) {
                                 val curIdx = channels.indexOfFirst { it.streamId == currentChannelId }
@@ -267,7 +305,7 @@ fun PlayerScreen(
                 }
             }
     ) {
-        // 1. سطح عرض الفيديو
+        // 1. سطح عرض الفيديو (SurfaceView عتادي لسلاسة 50/60fps)
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
@@ -277,7 +315,7 @@ fun PlayerScreen(
             }
         )
 
-        // 2. شريط معلومات البث الحي (معزول لمنع الثقل)
+        // 2. شريط معلومات البث الحي (HUD) مع التقييم من 5 وجودة SD/HD/FHD/4K
         if (showHud) {
             LiveHudOverlay(
                 channelName = currentChannelName,
@@ -339,7 +377,7 @@ fun PlayerScreen(
             }
         }
 
-        // 4. قائمة القنوات الجانبية بأسلوب beIN مع التنقل الدائري (الأولى <-> الأخيرة)
+        // 4. قائمة القنوات الجانبية بأسلوب beIN مع التنقل الدائري والتركيز المباشر
         if (activePanel == ActivePanel.CHANNELS) {
             Row(
                 modifier = Modifier
@@ -350,21 +388,49 @@ fun PlayerScreen(
                     .padding(10.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                // عمود المجموعات
+                // عمود المجموعات مع التنقل الدائري (الأولى <-> الأخيرة)
                 Column(modifier = Modifier.weight(0.40f).fillMaxHeight()) {
                     Text("المجموعات", color = Color(0xFF4CC9F0), fontSize = 15.sp)
                     Spacer(Modifier.height(6.dp))
-                    LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    LazyColumn(
+                        state = categoriesListState,
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
                         item {
                             Button(
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .focusRequester(firstCategoryFocus)
+                                    .onPreviewKeyEvent { ev ->
+                                        if (ev.type == KeyEventType.KeyDown && ev.key == Key.DirectionUp && visibleCategories.isNotEmpty()) {
+                                            scope.launch {
+                                                categoriesListState.scrollToItem(visibleCategories.size)
+                                                delay(70)
+                                                runCatching { lastCategoryFocus.requestFocus() }
+                                            }
+                                            true
+                                        } else false
+                                    },
                                 colors = if (selectedCategoryId == null) playingChannelColors else tvButtonColors,
                                 onClick = { selectedCategoryId = null }
                             ) { Text("الكل") }
                         }
-                        itemsIndexed(visibleCategories, key = { _, c -> c.categoryId }) { _, cat ->
+                        itemsIndexed(visibleCategories, key = { _, c -> c.categoryId }) { idx, cat ->
+                            val isLastCat = idx == visibleCategories.lastIndex
                             Button(
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .then(if (isLastCat) Modifier.focusRequester(lastCategoryFocus) else Modifier)
+                                    .onPreviewKeyEvent { ev ->
+                                        if (ev.type == KeyEventType.KeyDown && isLastCat && ev.key == Key.DirectionDown) {
+                                            scope.launch {
+                                                categoriesListState.scrollToItem(0)
+                                                delay(70)
+                                                runCatching { firstCategoryFocus.requestFocus() }
+                                            }
+                                            true
+                                        } else false
+                                    },
                                 colors = if (selectedCategoryId == cat.categoryId) playingChannelColors else tvButtonColors,
                                 onClick = { selectedCategoryId = cat.categoryId }
                             ) { Text(cat.name, maxLines = 1) }
@@ -372,7 +438,7 @@ fun PlayerScreen(
                     }
                 }
 
-                // عمود القنوات المرقم
+                // عمود القنوات المرقم مع التنقل الدائري والتركيز المباشر على أول/آخر قناة
                 Column(modifier = Modifier.weight(0.60f).fillMaxHeight()) {
                     Text("القنوات (${channels.size})", color = Color(0xFF80ED99), fontSize = 15.sp)
                     Spacer(Modifier.height(6.dp))
@@ -388,15 +454,25 @@ fun PlayerScreen(
                             Button(
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .then(if (isFirst) Modifier.focusRequester(firstChannelFocus) else Modifier)
+                                    .then(if (isLast) Modifier.focusRequester(lastChannelFocus) else Modifier)
                                     .then(if (isPlaying || (currentChannelId == null && isFirst)) Modifier.focusRequester(playingChannelFocus) else Modifier)
                                     .onPreviewKeyEvent { keyEvent ->
                                         if (keyEvent.type == KeyEventType.KeyDown) {
                                             if (isFirst && keyEvent.key == Key.DirectionUp && channels.size > 1) {
-                                                scope.launch { channelsListState.scrollToItem(channels.lastIndex) }
+                                                scope.launch {
+                                                    channelsListState.scrollToItem(channels.lastIndex)
+                                                    delay(70)
+                                                    runCatching { lastChannelFocus.requestFocus() }
+                                                }
                                                 return@onPreviewKeyEvent true
                                             }
                                             if (isLast && keyEvent.key == Key.DirectionDown && channels.size > 1) {
-                                                scope.launch { channelsListState.scrollToItem(0) }
+                                                scope.launch {
+                                                    channelsListState.scrollToItem(0)
+                                                    delay(70)
+                                                    runCatching { firstChannelFocus.requestFocus() }
+                                                }
                                                 return@onPreviewKeyEvent true
                                             }
                                         }
@@ -455,7 +531,7 @@ fun PlayerScreen(
             }
         }
 
-        // 6. الشريط الجانبي لرفع الجودة (5 خيارات بنطاق -5 إلى +5 بأسهم اليمين واليسار)
+        // 6. الشريط الجانبي لرفع الجودة (مدمج مع محرك VLC بدون التأثير على سلاسة 50/60fps)
         if (activePanel == ActivePanel.ENHANCEMENT) {
             Column(
                 modifier = Modifier
@@ -472,11 +548,10 @@ fun PlayerScreen(
                     modifier = Modifier.fillMaxWidth().focusRequester(panelFocus),
                     colors = tvButtonColors,
                     onClick = {
-                        val updated = enhancementConfig.copy(masterEnabled = !enhancementConfig.masterEnabled)
-                        enhancementConfig = updated
-                        playerEngine.applyLiveVisualEnhancement(updated)
+                        enhancementConfig = enhancementConfig.copy(masterEnabled = !enhancementConfig.masterEnabled)
+                        playerEngine.applyEnhancements(enhancementConfig)
                     }
-                ) { Text(if (enhancementConfig.masterEnabled) "الحالة: محسن (اضغط للأصلي)" else "الحالة: أصلي (اضغط للتفعيل)") }
+                ) { Text(if (enhancementConfig.masterEnabled) "الحالة: محسن (اضغط للأصلي)" else "الحالة: أصلي (مطفأ)") }
 
                 @Composable
                 fun stepButton(label: String, value: Int, onUpdate: (Int) -> Unit) {
@@ -487,55 +562,53 @@ fun PlayerScreen(
                             .onPreviewKeyEvent { ev ->
                                 if (ev.type == KeyEventType.KeyDown) {
                                     when (ev.key) {
-                                        Key.DirectionRight -> {
-                                            if (value < 5) onUpdate(value + 1)
-                                            true
-                                        }
-                                        Key.DirectionLeft -> {
-                                            if (value > -5) onUpdate(value - 1)
-                                            true
-                                        }
+                                        Key.DirectionRight -> { if (value < 5) onUpdate(value + 1); true }
+                                        Key.DirectionLeft -> { if (value > -5) onUpdate(value - 1); true }
                                         else -> false
                                     }
                                 } else false
                             },
                         colors = tvButtonColors,
-                        onClick = {
-                            val next = if (value >= 5) -5 else value + 1
-                            onUpdate(next)
-                        }
-                    ) {
-                        Text("$label:  ◀  $sign  ▶")
-                    }
+                        onClick = { onUpdate(if (value >= 5) -5 else value + 1) }
+                    ) { Text("$label:  ◀  $sign  ▶") }
                 }
 
                 stepButton("التباين", enhancementConfig.contrastStep) { v ->
                     enhancementConfig = enhancementConfig.copy(masterEnabled = true, contrastStep = v)
-                    playerEngine.applyLiveVisualEnhancement(enhancementConfig)
                 }
                 stepButton("الألوان", enhancementConfig.saturationStep) { v ->
                     enhancementConfig = enhancementConfig.copy(masterEnabled = true, saturationStep = v)
-                    playerEngine.applyLiveVisualEnhancement(enhancementConfig)
                 }
                 stepButton("السطوع", enhancementConfig.brightnessStep) { v ->
                     enhancementConfig = enhancementConfig.copy(masterEnabled = true, brightnessStep = v)
-                    playerEngine.applyLiveVisualEnhancement(enhancementConfig)
                 }
-                stepButton("حرارة اللون", enhancementConfig.warmthStep) { v ->
-                    enhancementConfig = enhancementConfig.copy(masterEnabled = true, warmthStep = v)
-                    playerEngine.applyLiveVisualEnhancement(enhancementConfig)
-                }
-                stepButton("الظلال", enhancementConfig.shadowStep) { v ->
-                    enhancementConfig = enhancementConfig.copy(masterEnabled = true, shadowStep = v)
-                    playerEngine.applyLiveVisualEnhancement(enhancementConfig)
+                stepButton("الظلال (Gamma)", enhancementConfig.gammaStep) { v ->
+                    enhancementConfig = enhancementConfig.copy(masterEnabled = true, gammaStep = v)
                 }
 
                 Button(
                     modifier = Modifier.fillMaxWidth(),
                     colors = tvButtonColors,
                     onClick = {
+                        enhancementConfig = enhancementConfig.copy(
+                            masterEnabled = true,
+                            deinterlaceYadif2x = !enhancementConfig.deinterlaceYadif2x
+                        )
+                    }
+                ) { Text("تنعيم 1080i: ${if (enhancementConfig.deinterlaceYadif2x) "مفعل" else "مطفأ"}") }
+
+                Button(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = playingChannelColors,
+                    onClick = { playerEngine.applyEnhancements(enhancementConfig) }
+                ) { Text("تطبيق التعديلات على البث") }
+
+                Button(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = tvButtonColors,
+                    onClick = {
                         enhancementConfig = EnhancementConfig()
-                        playerEngine.applyLiveVisualEnhancement(enhancementConfig)
+                        playerEngine.applyEnhancements(enhancementConfig)
                     }
                 ) { Text("استعادة الافتراضي") }
             }
@@ -552,7 +625,7 @@ fun PlayerScreen(
                     .padding(14.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text("إدارة المجموعات (اضغط للإخفاء/الإظهار)", color = Color(0xFF4CC9F0), fontSize = 15.sp)
+                Text("إدارة المجموعات (✓ ظاهرة / X مخفية)", color = Color(0xFF4CC9F0), fontSize = 15.sp)
                 LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     itemsIndexed(allCategories, key = { _, c -> c.categoryId }) { idx, cat ->
                         val mark = if (cat.isHidden) "[ X ]" else "[ ✓ ]"
@@ -567,36 +640,117 @@ fun PlayerScreen(
                                     loadData()
                                 }
                             }
-                        ) {
-                            Text("$mark  ${cat.name}", maxLines = 1)
-                        }
+                        ) { Text("$mark  ${cat.name}", maxLines = 1) }
                     }
                 }
             }
         }
 
-        // 8. شريط الإعدادات والاشتراك
-        if (activePanel == ActivePanel.SETTINGS) {
-            val ip = remember { LocalWebServer.getLocalIpAddress() }
+        // 8. شاشة الإدخال المباشر للاشتراك داخل التطبيق
+        if (activePanel == ActivePanel.DIRECT_INPUT) {
             Column(
                 modifier = Modifier
                     .align(Alignment.CenterEnd)
                     .fillMaxHeight()
-                    .fillMaxWidth(0.32f)
-                    .background(Color(0xE60D1117))
+                    .fillMaxWidth(0.38f)
+                    .background(Color(0xF20D1117))
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text("إدخال الاشتراك من الشاشة مباشرة", color = Color(0xFF4CC9F0), fontSize = 16.sp)
+
+                @Composable
+                fun tvInput(label: String, value: String, onValueChange: (String) -> Unit, mod: Modifier = Modifier) {
+                    Column {
+                        Text(label, color = Color.LightGray, fontSize = 12.sp)
+                        BasicTextField(
+                            value = value,
+                            onValueChange = onValueChange,
+                            singleLine = true,
+                            textStyle = TextStyle(color = Color.White, fontSize = 14.sp),
+                            cursorBrush = SolidColor(Color(0xFF4CC9F0)),
+                            modifier = mod
+                                .fillMaxWidth()
+                                .background(Color(0xFF1F2937), RoundedCornerShape(6.dp))
+                                .border(1.dp, Color(0xFF4CC9F0), RoundedCornerShape(6.dp))
+                                .padding(10.dp)
+                        )
+                    }
+                }
+
+                tvInput("رابط السيرفر (Xtream Host)", inputHost, { inputHost = it }, Modifier.focusRequester(panelFocus))
+                tvInput("اسم المستخدم (Username)", inputUser, { inputUser = it })
+                tvInput("كلمة المرور (Password)", inputPass, { inputPass = it })
+
+                Button(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = playingChannelColors,
+                    onClick = {
+                        if (inputHost.isNotBlank() && inputUser.isNotBlank()) {
+                            repository.saveXtreamCredentials(inputHost, inputUser, inputPass)
+                            statusMessage = "جاري جلب قنوات Xtream..."
+                            activePanel = ActivePanel.NONE
+                            onRequestSync()
+                        }
+                    }
+                ) { Text("حفظ وجلب اشتراك Xtream") }
+
+                Spacer(Modifier.height(6.dp))
+                tvInput("أو رابط M3U مباشر", inputM3u, { inputM3u = it })
+
+                Button(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = tvButtonColors,
+                    onClick = {
+                        if (inputM3u.isNotBlank()) {
+                            repository.saveM3uUrl(inputM3u)
+                            statusMessage = "جاري جلب رابط M3U..."
+                            activePanel = ActivePanel.NONE
+                            onRequestSync()
+                        }
+                    }
+                ) { Text("حفظ وجلب رابط M3U") }
+            }
+        }
+
+        // 9. شريط الإعدادات والاشتراك مع رمز QR Code
+        if (activePanel == ActivePanel.SETTINGS) {
+            val ip = remember { LocalWebServer.getLocalIpAddress() }
+            val setupUrl = "http://$ip:8080"
+            val qrBitmap = remember(setupUrl) { generateQrBitmap(setupUrl) }
+
+            Column(
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .fillMaxHeight()
+                    .fillMaxWidth(0.34f)
+                    .background(Color(0xEB0D1117))
                     .padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Text("الإعدادات والاشتراك", color = Color(0xFF4CC9F0), fontSize = 16.sp)
-                Text(
-                    text = "لإضافة اشتراك Xtream أو M3U أو الصوتيات، افتح من جوالك:",
-                    color = Color.LightGray,
-                    fontSize = 13.sp
-                )
-                Text(text = "http://$ip:8080", color = Color(0xFF80ED99), fontSize = 18.sp)
+
+                if (qrBitmap != null) {
+                    Image(
+                        bitmap = qrBitmap,
+                        contentDescription = "QR Code",
+                        modifier = Modifier
+                            .size(130.dp)
+                            .background(Color.White, RoundedCornerShape(8.dp))
+                            .padding(6.dp)
+                    )
+                }
+                Text(text = setupUrl, color = Color(0xFF80ED99), fontSize = 15.sp)
 
                 Button(
                     modifier = Modifier.fillMaxWidth().focusRequester(panelFocus),
+                    colors = tvButtonColors,
+                    onClick = { activePanel = ActivePanel.DIRECT_INPUT }
+                ) { Text("إدخال الاشتراك من الشاشة مباشرة") }
+
+                Button(
+                    modifier = Modifier.fillMaxWidth(),
                     colors = tvButtonColors,
                     onClick = {
                         val next = when (sortMode) {
