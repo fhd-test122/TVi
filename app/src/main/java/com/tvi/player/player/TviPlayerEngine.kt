@@ -1,11 +1,15 @@
 package com.tvi.player.player
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.audio.BaseAudioProcessor
@@ -107,15 +111,42 @@ class TviPlayerEngine(private val context: Context) {
     private val delayAudioProcessor = DelayAudioProcessor()
     private val mainPcmTap = PcmEnergyTapProcessor()
     private val extPcmTap = PcmEnergyTapProcessor()
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     private var currentUrl: String? = null
+    private var isUserStopped = false
 
-    // قياس الفريمات الفعلية المعروضة على الشاشة
     private var lastSampleTimeMs = 0L
     private var lastRenderedFrames = 0
     private var measuredFps = 0
 
-    fun init(userAgent: String = "TVi-Player/2.0") {
+    // إعادة اتصال تلقائي عند انقطاع السيرفر أو انتهاء الجلسة المؤقتة
+    private val reconnectRunnable = Runnable {
+        val url = currentUrl
+        if (!isUserStopped && url != null && exoPlayer != null) {
+            exoPlayer?.setMediaItem(MediaItem.fromUri(url))
+            exoPlayer?.prepare()
+            exoPlayer?.playWhenReady = true
+        }
+    }
+
+    private val playerListener = object : Player.Listener {
+        override fun onPlayerError(error: PlaybackException) {
+            if (!isUserStopped) {
+                mainHandler.removeCallbacks(reconnectRunnable)
+                mainHandler.postDelayed(reconnectRunnable, 1500)
+            }
+        }
+
+        override fun onPlaybackStateChanged(playbackState: Int) {
+            if (playbackState == Player.STATE_ENDED && !isUserStopped) {
+                mainHandler.removeCallbacks(reconnectRunnable)
+                mainHandler.postDelayed(reconnectRunnable, 1200)
+            }
+        }
+    }
+
+    fun init(userAgent: String = "TVi-Player/2.1") {
         if (exoPlayer != null) return
 
         val httpFactory = DefaultHttpDataSource.Factory()
@@ -124,21 +155,20 @@ class TviPlayerEngine(private val context: Context) {
             .setConnectTimeoutMs(15000)
             .setReadTimeoutMs(20000)
 
+        // إزالة setConstantBitrateSeekingEnabled نهائياً لمنع توقف البث المباشر
         val extractorsFactory = DefaultExtractorsFactory()
             .setTsExtractorFlags(
                 DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES or
                     DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS
             )
-            .setConstantBitrateSeekingEnabled(true)
 
         val mediaSourceFactory = DefaultMediaSourceFactory(context, extractorsFactory)
             .setDataSourceFactory(httpFactory)
 
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(5000, 30000, 2000, 3000)
+            .setBufferDurationsMs(4000, 30000, 1500, 2500)
             .build()
 
-        // المشغل الرئيسي: عرض عتادي مباشر بدون أي فلاتر فيديو لأعلى فريمات وثبات
         val mainRenderersFactory = object : DefaultRenderersFactory(context) {
             override fun buildAudioSink(
                 context: Context,
@@ -156,9 +186,9 @@ class TviPlayerEngine(private val context: Context) {
             .setLoadControl(loadControl)
             .build().apply {
                 videoChangeFrameRateStrategy = C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS
+                addListener(playerListener)
             }
 
-        // المشغل الصوتي المستقل للمعلق الخارجي (SatFamily أو قناة صوتية ثابتة)
         val audioRenderersFactory = object : DefaultRenderersFactory(context) {
             override fun buildAudioSink(
                 context: Context,
@@ -191,7 +221,9 @@ class TviPlayerEngine(private val context: Context) {
 
     fun play(url: String) {
         if (exoPlayer == null) init()
+        isUserStopped = false
         currentUrl = url
+        mainHandler.removeCallbacks(reconnectRunnable)
 
         lastSampleTimeMs = SystemClock.elapsedRealtime()
         lastRenderedFrames = 0
@@ -221,16 +253,16 @@ class TviPlayerEngine(private val context: Context) {
         delayAudioProcessor.setDelayMs(delayMs)
     }
 
-    // تشغيل الوزن التلقائي في الخلفية لمدة 10 ثوانٍ دون إيقاف المباراة
+    // تحليل لمدة 18 ثانية لالتقاط ترددات الملعب بدقة
     suspend fun runAutoSync(currentDelayMs: Long): AutoSyncResult {
         mainPcmTap.startCapture()
         extPcmTap.startCapture()
-        delay(10000)
+        delay(18000)
         val mainEnv = mainPcmTap.stopAndGetEnvelope()
         val extEnv = extPcmTap.stopAndGetEnvelope()
 
         return withContext(Dispatchers.Default) {
-            AutoSyncEngine.computeAlignment(mainEnv, extEnv, currentDelayMs)
+            AutoSyncEngine.computeAlignment(mainEnv, extEnv)
         }
     }
 
@@ -241,12 +273,15 @@ class TviPlayerEngine(private val context: Context) {
     }
 
     fun stopPlayback() {
+        isUserStopped = true
+        mainHandler.removeCallbacks(reconnectRunnable)
         audioPlayer?.stop()
         exoPlayer?.stop()
     }
 
     fun resumePlayback() {
         val url = currentUrl ?: return
+        isUserStopped = false
         if (exoPlayer?.isPlaying != true) {
             play(url)
         }
@@ -363,6 +398,9 @@ class TviPlayerEngine(private val context: Context) {
     }
 
     fun release() {
+        isUserStopped = true
+        mainHandler.removeCallbacks(reconnectRunnable)
+        exoPlayer?.removeListener(playerListener)
         audioPlayer?.release()
         exoPlayer?.release()
         audioPlayer = null
