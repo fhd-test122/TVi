@@ -1,21 +1,35 @@
 package com.tvi.player.player
 
 import android.content.Context
-import android.net.Uri
-import org.videolan.libvlc.LibVLC
-import org.videolan.libvlc.Media
-import org.videolan.libvlc.MediaPlayer
-import org.videolan.libvlc.interfaces.IMedia
-import org.videolan.libvlc.util.VLCVideoLayout
+import androidx.annotation.OptIn
+import androidx.media3.common.C
+import androidx.media3.common.Effect
+import androidx.media3.common.MediaItem
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.audio.AudioProcessor
+import androidx.media3.common.audio.BaseAudioProcessor
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.effect.Contrast
+import androidx.media3.effect.HslAdjustment
+import androidx.media3.effect.RgbAdjustment
+import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.ui.PlayerView
+import java.nio.ByteBuffer
+import java.util.ArrayDeque
 import kotlin.math.roundToInt
 
 data class EnhancementConfig(
-    val masterEnabled: Boolean = false,
-    val contrastStep: Int = 0,
-    val saturationStep: Int = 0,
-    val brightnessStep: Int = 0,
-    val warmthStep: Int = 0,
-    val shadowStep: Int = 0
+    val masterEnabled: Boolean = false, // مطفأ افتراضياً لضمان أعلى أداء خام
+    val contrastStep: Int = 0,          // -5 .. +5
+    val saturationStep: Int = 0,        // -5 .. +5
+    val brightnessStep: Int = 0,        // -5 .. +5
+    val warmthStep: Int = 0             // -5 .. +5
 )
 
 data class StreamHudInfo(
@@ -26,154 +40,249 @@ data class StreamHudInfo(
 )
 
 data class AudioTrackOption(
-    val id: Int,
-    val name: String
+    val groupIndex: Int,
+    val trackIndex: Int,
+    val name: String,
+    val isSelected: Boolean
 )
 
+// معالج تأخير صوتي مخصص لمزامنة الصوت الخارجي بدقة
+@OptIn(UnstableApi::class)
+class DelayAudioProcessor : BaseAudioProcessor() {
+    @Volatile
+    private var delayMs: Long = 0L
+    private val queue = ArrayDeque<ByteArray>()
+    private var queuedBytes = 0
+    private var bytesPerSecond = 192000
+
+    fun setDelayMs(ms: Long) {
+        delayMs = ms.coerceIn(0L, 60000L)
+    }
+
+    override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
+        val sampleBytes = if (inputAudioFormat.encoding == C.ENCODING_PCM_16BIT) 2 else 2
+        bytesPerSecond = inputAudioFormat.sampleRate * inputAudioFormat.channelCount * sampleBytes
+        return inputAudioFormat
+    }
+
+    override fun queueInput(inputBuffer: ByteBuffer) {
+        val remaining = inputBuffer.remaining()
+        if (remaining == 0) return
+
+        val targetBytes = ((bytesPerSecond.toLong() * delayMs) / 1000L).toInt()
+        if (targetBytes <= 0) {
+            queue.clear()
+            queuedBytes = 0
+            val out = replaceOutputBuffer(remaining)
+            out.put(inputBuffer)
+            out.flip()
+            return
+        }
+
+        val chunk = ByteArray(remaining)
+        inputBuffer.get(chunk)
+        queue.addLast(chunk)
+        queuedBytes += remaining
+
+        if (queuedBytes >= targetBytes) {
+            val next = queue.pollFirst() ?: return
+            queuedBytes -= next.size
+            val out = replaceOutputBuffer(next.size)
+            out.put(next)
+            out.flip()
+        } else {
+            val out = replaceOutputBuffer(0)
+            out.flip()
+        }
+    }
+
+    override fun onFlush() {
+        queue.clear()
+        queuedBytes = 0
+    }
+
+    override fun onReset() {
+        queue.clear()
+        queuedBytes = 0
+    }
+}
+
+@OptIn(UnstableApi::class)
 class TviPlayerEngine(private val context: Context) {
-    private var libVlc: LibVLC? = null
-    private var mediaPlayer: MediaPlayer? = null
-    private var audioPlayer: MediaPlayer? = null // مشغل مستقل للصوتيات الخارجية وقنوات الصوت البديلة
+    private var exoPlayer: ExoPlayer? = null
+    private var audioPlayer: ExoPlayer? = null
+    private val delayAudioProcessor = DelayAudioProcessor()
+
     private var currentUrl: String? = null
     private var lastConfig: EnhancementConfig = EnhancementConfig()
 
-    fun init(bufferMs: Int = 1500, userAgent: String = "TVi-Player/1.5") {
-        if (libVlc != null) return
-        val options = arrayListOf(
-            "--network-caching=$bufferMs",
-            "--live-caching=$bufferMs",
-            "--clock-jitter=0",
-            "--clock-synchro=0",
-            "--http-user-agent=$userAgent",
-            "--audio-filter=normvol",
-            "--avcodec-hw=any"
-        )
-        libVlc = LibVLC(context, options)
-        mediaPlayer = MediaPlayer(libVlc)
-        audioPlayer = MediaPlayer(libVlc)
+    fun init(userAgent: String = "TVi-Player/1.5") {
+        if (exoPlayer != null) return
+
+        val httpFactory = DefaultHttpDataSource.Factory()
+            .setUserAgent(userAgent)
+            .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(15000)
+            .setReadTimeoutMs(15000)
+
+        val mediaSourceFactory = DefaultMediaSourceFactory(context)
+            .setDataSourceFactory(httpFactory)
+
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(1500, 15000, 1000, 1500)
+            .build()
+
+        // 1. المشغل الرئيسي للفيديو (50/60fps عتادي + فلاتر GPU)
+        exoPlayer = ExoPlayer.Builder(context)
+            .setMediaSourceFactory(mediaSourceFactory)
+            .setLoadControl(loadControl)
+            .build()
+
+        // 2. مشغل صوتي مستقل للصوتيات الخارجية وقنوات الصوت الثابتة (بدون فيديو)
+        val audioRenderersFactory = object : DefaultRenderersFactory(context) {
+            override fun buildAudioSink(
+                context: Context,
+                enableFloatOutput: Boolean,
+                enableAudioTrackPlaybackParams: Boolean
+            ): AudioSink {
+                return DefaultAudioSink.Builder(context)
+                    .setAudioProcessors(arrayOf(delayAudioProcessor))
+                    .build()
+            }
+        }
+
+        audioPlayer = ExoPlayer.Builder(context, audioRenderersFactory)
+            .setMediaSourceFactory(mediaSourceFactory)
+            .setLoadControl(loadControl)
+            .build().apply {
+                // تعطيل مسار الفيديو في مشغل الصوت ليكون خفيفاً جداً
+                trackSelectionParameters = trackSelectionParameters
+                    .buildUpon()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true)
+                    .build()
+            }
     }
 
-    fun attachView(videoLayout: VLCVideoLayout) {
-        if (libVlc == null) init()
-        videoLayout.keepScreenOn = true
-        // SurfaceView (false) للحصول على أقصى حدة وسلاسة 50/60fps مثل TiviMate
-        mediaPlayer?.attachViews(videoLayout, null, false, false)
+    fun attachPlayerView(playerView: PlayerView) {
+        if (exoPlayer == null) init()
+        playerView.useController = false
+        playerView.keepScreenOn = true
+        playerView.player = exoPlayer
     }
 
     fun play(url: String, config: EnhancementConfig) {
-        if (libVlc == null) init()
+        if (exoPlayer == null) init()
         currentUrl = url
         lastConfig = config
-        val vlc = libVlc ?: return
 
-        // إيقاف أي صوت خارجي سابق وإعادة صوت القناة الأساسية
         audioPlayer?.stop()
-        mediaPlayer?.volume = 100
+        exoPlayer?.volume = 1f
+        applyGpuEnhancements(config)
 
-        val media = Media(vlc, Uri.parse(url)).apply {
-            setHWDecoderEnabled(true, true)
-            applyVlcColorOptions(this, config)
-        }
-        mediaPlayer?.media = media
-        media.release()
-        mediaPlayer?.play()
+        exoPlayer?.setMediaItem(MediaItem.fromUri(url))
+        exoPlayer?.prepare()
+        exoPlayer?.playWhenReady = true
     }
 
-    fun applyLiveVisualEnhancement(config: EnhancementConfig) {
+    // تطبيق فلاتر الصورة عبر معالج الرسوميات (GPU Effects)
+    fun applyGpuEnhancements(config: EnhancementConfig) {
         lastConfig = config
-        val url = currentUrl ?: return
-        play(url, config)
-    }
+        val player = exoPlayer ?: return
+        val effects = mutableListOf<Effect>()
 
-    private fun applyVlcColorOptions(media: Media, config: EnhancementConfig) {
-        if (!config.masterEnabled) return
-        val hasChanges = config.contrastStep != 0 || config.saturationStep != 0 ||
-            config.brightnessStep != 0 || config.shadowStep != 0
-        if (!hasChanges) return
-
-        val contrast = (1.0f + config.contrastStep * 0.08f).coerceIn(0.5f, 1.8f)
-        val saturation = (1.0f + config.saturationStep * 0.12f).coerceIn(0.3f, 2.0f)
-        val brightness = (1.0f + config.brightnessStep * 0.06f).coerceIn(0.6f, 1.5f)
-        val gamma = (1.0f + config.shadowStep * 0.08f).coerceIn(0.6f, 1.6f)
-
-        media.addOption(":video-filter=adjust")
-        media.addOption(":contrast=$contrast")
-        media.addOption(":saturation=$saturation")
-        media.addOption(":brightness=$brightness")
-        media.addOption(":gamma=$gamma")
-    }
-
-    // تشغيل صوت SatFamily أو صوت أي قناة أخرى في مشغل صوتي مستقل (بدون فيديو) مع كتم القناة الأساسية
-    fun attachExternalAudio(audioUrl: String, delayMs: Long) {
-        val vlc = libVlc ?: return
-        mediaPlayer?.volume = 0
-        audioPlayer?.stop()
-
-        val audioMedia = Media(vlc, Uri.parse(audioUrl)).apply {
-            addOption(":no-video")
-            addOption(":network-caching=1500")
-            addOption(":live-caching=1500")
+        if (config.masterEnabled) {
+            if (config.contrastStep != 0) {
+                val contrastVal = (config.contrastStep * 0.12f).coerceIn(-0.6f, 0.6f)
+                effects.add(Contrast(contrastVal))
+            }
+            if (config.saturationStep != 0 || config.brightnessStep != 0) {
+                val hsl = HslAdjustment.Builder()
+                    .adjustSaturation(config.saturationStep * 15f)
+                    .adjustLightness(config.brightnessStep * 8f)
+                    .build()
+                effects.add(hsl)
+            }
+            if (config.warmthStep != 0) {
+                val red = (1.0f + config.warmthStep * 0.04f).coerceIn(0.8f, 1.25f)
+                val blue = (1.0f - config.warmthStep * 0.04f).coerceIn(0.8f, 1.25f)
+                val rgb = RgbAdjustment.Builder()
+                    .setRedScale(red)
+                    .setBlueScale(blue)
+                    .build()
+                effects.add(rgb)
+            }
         }
-        audioPlayer?.media = audioMedia
-        audioMedia.release()
-        audioPlayer?.volume = 100
-        audioPlayer?.audioDelay = delayMs * 1000L
-        audioPlayer?.play()
+        player.setVideoEffects(effects)
+    }
+
+    // تشغيل صوت SatFamily أو أي قناة صوتية ثابتة في المشغل الصوتي المستقل
+    fun attachExternalAudio(audioUrl: String, delayMs: Long) {
+        if (audioPlayer == null) init()
+        exoPlayer?.volume = 0f
+        delayAudioProcessor.setDelayMs(delayMs)
+
+        audioPlayer?.stop()
+        audioPlayer?.setMediaItem(MediaItem.fromUri(audioUrl))
+        audioPlayer?.prepare()
+        audioPlayer?.volume = 1f
+        audioPlayer?.playWhenReady = true
     }
 
     fun setAudioDelayMs(delayMs: Long) {
-        audioPlayer?.audioDelay = delayMs * 1000L
+        delayAudioProcessor.setDelayMs(delayMs)
     }
 
     fun resetToOriginalAudio() {
         audioPlayer?.stop()
-        mediaPlayer?.volume = 100
-        mediaPlayer?.audioDelay = 0L
+        delayAudioProcessor.setDelayMs(0L)
+        exoPlayer?.volume = 1f
     }
 
     fun stopPlayback() {
         audioPlayer?.stop()
-        mediaPlayer?.stop()
+        exoPlayer?.stop()
     }
 
     fun resumePlayback() {
         val url = currentUrl ?: return
-        if (mediaPlayer?.isPlaying != true) {
+        if (exoPlayer?.isPlaying != true) {
             play(url, lastConfig)
         }
     }
 
     fun getAudioTracks(): List<AudioTrackOption> {
-        val tracks = mediaPlayer?.audioTracks ?: return emptyList()
-        return tracks.map { AudioTrackOption(it.id, it.name ?: "مسار ${it.id}") }
-    }
-
-    fun getCurrentAudioTrackId(): Int = mediaPlayer?.audioTrack ?: -1
-
-    fun selectAudioTrack(trackId: Int) {
-        audioPlayer?.stop()
-        mediaPlayer?.volume = 100
-        mediaPlayer?.setAudioTrack(trackId)
-    }
-
-    fun getLiveHudInfo(): StreamHudInfo {
-        val mp = mediaPlayer ?: return StreamHudInfo()
-        val media = mp.media
-
-        var videoTrack: IMedia.VideoTrack? = mp.currentVideoTrack
-        if ((videoTrack == null || videoTrack.width <= 0) && media != null) {
-            for (i in 0 until media.trackCount) {
-                val t = media.getTrack(i)
-                if (t is IMedia.VideoTrack && t.width > 0) {
-                    videoTrack = t
-                    break
+        val groups = exoPlayer?.currentTracks?.groups ?: return emptyList()
+        val list = mutableListOf<AudioTrackOption>()
+        groups.forEachIndexed { gIdx, group ->
+            if (group.type == C.TRACK_TYPE_AUDIO) {
+                for (tIdx in 0 until group.length) {
+                    val fmt = group.getTrackFormat(tIdx)
+                    val label = fmt.label ?: fmt.language ?: "مسار صوتي ${list.size + 1}"
+                    list.add(AudioTrackOption(gIdx, tIdx, label, group.isTrackSelected(tIdx)))
                 }
             }
         }
+        return list
+    }
 
-        val width = videoTrack?.width ?: 0
-        val height = videoTrack?.height ?: 0
+    fun selectAudioTrack(option: AudioTrackOption) {
+        val player = exoPlayer ?: return
+        audioPlayer?.stop()
+        player.volume = 1f
+        val group = player.currentTracks.groups.getOrNull(option.groupIndex) ?: return
+        val override = TrackSelectionOverride(group.mediaTrackGroup, option.trackIndex)
+        player.trackSelectionParameters = player.trackSelectionParameters
+            .buildUpon()
+            .setOverrideForType(override)
+            .build()
+    }
 
+    fun getLiveHudInfo(): StreamHudInfo {
+        val player = exoPlayer ?: return StreamHudInfo()
+        val fmt = player.videoFormat
+
+        val width = fmt?.width ?: 0
+        val height = fmt?.height ?: 0
         val qualityLabel = when {
             height >= 2100 || width >= 3800 -> "4K"
             height >= 1400 -> "2K"
@@ -183,21 +292,11 @@ class TviPlayerEngine(private val context: Context) {
             else -> "--"
         }
 
-        val fpsNum = videoTrack?.frameRateNum ?: 0
-        val fpsDen = videoTrack?.frameRateDen ?: 0
-        val fpsVal = if (fpsDen > 0 && fpsNum > 0) {
-            (fpsNum.toFloat() / fpsDen.toFloat()).roundToInt()
-        } else 0
+        val fpsVal = fmt?.frameRate?.takeIf { it > 0f }?.roundToInt() ?: 0
+        val bitrateKbps = (fmt?.bitrate?.takeIf { it > 0 } ?: 0) / 1000
+        val dropped = player.videoDecoderCounters?.droppedBufferCount ?: 0
 
-        val stats = media?.stats
-        val liveBitrateKbps = when {
-            stats != null && stats.demuxBitrate > 0f -> (stats.demuxBitrate * 8000f).toInt()
-            stats != null && stats.inputBitrate > 0f -> (stats.inputBitrate * 8000f).toInt()
-            videoTrack != null && videoTrack.bitrate > 0 -> videoTrack.bitrate / 1000
-            else -> 0
-        }
-
-        val ratingText = if (height > 0 || liveBitrateKbps > 0) {
+        val ratingText = if (height > 0 || bitrateKbps > 0) {
             var score = 0.0
             score += when (qualityLabel) {
                 "4K" -> 2.0
@@ -212,19 +311,17 @@ class TviPlayerEngine(private val context: Context) {
                 else -> 0.25
             }
             score += when {
-                liveBitrateKbps >= 6000 -> 1.0
-                liveBitrateKbps >= 3000 -> 0.65
-                liveBitrateKbps >= 1000 -> 0.35
-                else -> 0.1
+                bitrateKbps >= 6000 -> 1.0
+                bitrateKbps >= 3000 -> 0.65
+                bitrateKbps >= 1000 -> 0.35
+                else -> 0.2
             }
-            val lostPics = stats?.lostPictures ?: 0
             score += when {
-                lostPics == 0 -> 0.5
-                lostPics <= 5 -> 0.25
+                dropped == 0 -> 0.5
+                dropped <= 5 -> 0.25
                 else -> 0.0
             }
-            val finalScore = score.roundToInt().coerceIn(1, 5)
-            "5/$finalScore"
+            "5/${score.roundToInt().coerceIn(1, 5)}"
         } else {
             "--"
         }
@@ -232,20 +329,15 @@ class TviPlayerEngine(private val context: Context) {
         return StreamHudInfo(
             qualityLabel = qualityLabel,
             fps = if (fpsVal > 0) "${fpsVal}fps" else "--",
-            bitrateKbps = liveBitrateKbps,
+            bitrateKbps = bitrateKbps,
             ratingText = ratingText
         )
     }
 
     fun release() {
-        audioPlayer?.stop()
         audioPlayer?.release()
-        mediaPlayer?.stop()
-        mediaPlayer?.detachViews()
-        mediaPlayer?.release()
-        libVlc?.release()
+        exoPlayer?.release()
         audioPlayer = null
-        mediaPlayer = null
-        libVlc = null
+        exoPlayer = null
     }
 }
