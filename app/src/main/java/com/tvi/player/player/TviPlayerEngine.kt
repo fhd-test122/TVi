@@ -42,7 +42,9 @@ class TviPlayerEngine(private val context: Context) {
     }
 
     fun attachView(videoLayout: VLCVideoLayout) {
-        mediaPlayer?.attachViews(videoLayout, null, false, false)
+        if (libVlc == null) init()
+        // تفعيل TextureView (true) لضمان ظهور الصورة فوقها القوائم الشفافة بدون شاشة سوداء
+        mediaPlayer?.attachViews(videoLayout, null, false, true)
     }
 
     fun detachView() {
