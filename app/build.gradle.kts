@@ -11,8 +11,8 @@ android {
         applicationId = "com.tvi.player"
         minSdk = 24
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.2"
     }
 
     buildTypes {
@@ -46,4 +46,7 @@ dependencies {
     implementation("androidx.compose.foundation:foundation:1.6.8")
     implementation("androidx.tv:tv-foundation:1.0.0-alpha10")
     implementation("androidx.tv:tv-material:1.0.0-alpha10")
+
+    // محرك التشغيل LibVLC (يدعم 4K 60fps ومرشحات الصورة والصوت الخارجي)
+    implementation("org.videolan.android:libvlc-all:3.6.0")
 }
