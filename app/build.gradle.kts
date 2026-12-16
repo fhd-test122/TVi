@@ -12,8 +12,8 @@ android {
         applicationId = "com.tvi.player"
         minSdk = 24
         targetSdk = 34
-        versionCode = 3
-        versionName = "1.3"
+        versionCode = 4
+        versionName = "1.4"
 
         ndk {
             abiFilters += listOf("armeabi-v7a", "arm64-v8a")
@@ -55,14 +55,17 @@ dependencies {
     // محرك التشغيل LibVLC
     implementation("org.videolan.android:libvlc-all:3.6.0")
 
-    // قاعدة بيانات Room (لتحمل 55,000 قناة بث مباشر مع الترتيب والإخفاء)
+    // قاعدة بيانات Room
     val roomVersion = "2.6.1"
     implementation("androidx.room:room-runtime:$roomVersion")
     implementation("androidx.room:room-ktx:$roomVersion")
     ksp("androidx.room:room-compiler:$roomVersion")
 
-    // الشبكة + JSON + خادم الإعداد المحلي عبر الجوال
+    // الشبكة + JSON + خادم الإعداد المحلي
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.google.code.gson:gson:2.11.0")
     implementation("org.nanohttpd:nanohttpd:2.3.1")
+
+    // توليد رمز QR Code داخل التطبيق
+    implementation("com.google.zxing:core:3.5.3")
 }
