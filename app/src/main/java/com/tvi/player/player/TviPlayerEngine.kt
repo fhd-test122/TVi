@@ -1,19 +1,20 @@
 package com.tvi.player.player
 
 import android.content.Context
+import android.os.SystemClock
 import androidx.annotation.OptIn
 import androidx.media3.common.C
-import androidx.media3.common.Effect
 import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.audio.BaseAudioProcessor
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultHttpDataSource
-import androidx.media3.effect.Contrast
-import androidx.media3.effect.HslAdjustment
-import androidx.media3.effect.RgbAdjustment
+import androidx.media3.datasource.TransferListener
+import androidx.media3.effect.RgbMatrix
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
@@ -25,14 +26,15 @@ import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
 import androidx.media3.ui.PlayerView
 import java.nio.ByteBuffer
 import java.util.ArrayDeque
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
 
 data class EnhancementConfig(
     val masterEnabled: Boolean = false,
-    val contrastStep: Int = 0,
-    val saturationStep: Int = 0,
-    val brightnessStep: Int = 0,
-    val warmthStep: Int = 0
+    val contrastStep: Int = 0,          // -5 .. +5
+    val saturationStep: Int = 0,        // -5 .. +5
+    val brightnessStep: Int = 0,        // -5 .. +5
+    val warmthStep: Int = 0             // -5 .. +5
 )
 
 data class StreamHudInfo(
@@ -48,6 +50,58 @@ data class AudioTrackOption(
     val name: String,
     val isSelected: Boolean
 )
+
+// فلتر ألوان ديناميكي يعمل على الـ GPU ويتحدث فورياً على كل إطار بدون إعادة تشغيل القناة
+@OptIn(UnstableApi::class)
+class LiveColorMatrixEffect : RgbMatrix {
+    @Volatile
+    var config: EnhancementConfig = EnhancementConfig()
+
+    private val identity = floatArrayOf(
+        1f, 0f, 0f, 0f,
+        0f, 1f, 0f, 0f,
+        0f, 0f, 1f, 0f,
+        0f, 0f, 0f, 1f
+    )
+
+    override fun getMatrix(presentationTimeUs: Long, useHdr: Boolean): FloatArray {
+        val cfg = config
+        if (!cfg.masterEnabled) return identity
+
+        val contrast = (1.0f + cfg.contrastStep * 0.08f).coerceIn(0.6f, 1.6f)
+        val saturation = (1.0f + cfg.saturationStep * 0.14f).coerceIn(0.2f, 2.0f)
+        val brightness = (cfg.brightnessStep * 0.05f).coerceIn(-0.3f, 0.3f)
+        val redScale = (1.0f + cfg.warmthStep * 0.04f).coerceIn(0.8f, 1.25f)
+        val blueScale = (1.0f - cfg.warmthStep * 0.04f).coerceIn(0.8f, 1.25f)
+
+        val invSat = 1f - saturation
+        val rw = 0.2126f * invSat
+        val gw = 0.7152f * invSat
+        val bw = 0.0722f * invSat
+
+        val r0 = (rw + saturation) * contrast * redScale
+        val r1 = gw * contrast * redScale
+        val r2 = bw * contrast * redScale
+
+        val g0 = rw * contrast
+        val g1 = (gw + saturation) * contrast
+        val g2 = bw * contrast
+
+        val b0 = rw * contrast * blueScale
+        val b1 = gw * contrast * blueScale
+        val b2 = (bw + saturation) * contrast * blueScale
+
+        val offset = 0.5f * (1f - contrast) + brightness
+
+        // مصفوفة OpenGL 4x4 (Column-Major)
+        return floatArrayOf(
+            r0, g0, b0, 0f,
+            r1, g1, b1, 0f,
+            r2, g2, b2, 0f,
+            offset, offset, offset, 1f
+        )
+    }
+}
 
 @OptIn(UnstableApi::class)
 class DelayAudioProcessor : BaseAudioProcessor() {
@@ -114,21 +168,47 @@ class TviPlayerEngine(private val context: Context) {
     private var exoPlayer: ExoPlayer? = null
     private var audioPlayer: ExoPlayer? = null
     private val delayAudioProcessor = DelayAudioProcessor()
+    private val liveColorEffect = LiveColorMatrixEffect()
 
     private var currentUrl: String? = null
     private var lastConfig: EnhancementConfig = EnhancementConfig()
-    private var hasAppliedEffectsOnce = false
+    private var isEffectPipelineAttached = false
 
-    fun init(userAgent: String = "TVi-Player/1.6") {
+    // عدادات القياس الحقيقي للبيتريت والفريمات
+    private val totalBytesTransferred = AtomicLong(0L)
+    private var lastSampleTimeMs = 0L
+    private var lastSampleBytes = 0L
+    private var lastRenderedFrames = 0
+    private var measuredBitrateKbps = 0
+    private var measuredFps = 0
+
+    private val bitrateListener = object : TransferListener {
+        override fun onTransferInitializing(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {}
+        override fun onTransferStart(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {}
+        override fun onBytesTransferred(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean, bytesTransferred: Int) {
+            if (isNetwork && bytesTransferred > 0) {
+                totalBytesTransferred.addAndGet(bytesTransferred.toLong())
+            }
+        }
+        override fun onTransferEnd(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {}
+    }
+
+    fun init(userAgent: String = "TVi-Player/1.7") {
         if (exoPlayer != null) return
 
-        val httpFactory = DefaultHttpDataSource.Factory()
+        val mainHttpFactory = DefaultHttpDataSource.Factory()
+            .setUserAgent(userAgent)
+            .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(15000)
+            .setReadTimeoutMs(20000)
+            .setTransferListener(bitrateListener)
+
+        val audioHttpFactory = DefaultHttpDataSource.Factory()
             .setUserAgent(userAgent)
             .setAllowCrossProtocolRedirects(true)
             .setConnectTimeoutMs(15000)
             .setReadTimeoutMs(20000)
 
-        // إعدادات مستخرج MPEG-TS الخاصة بقنوات IPTV لمنع التوقف وهبوط الفريمات
         val extractorsFactory = DefaultExtractorsFactory()
             .setTsExtractorFlags(
                 DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES or
@@ -136,10 +216,12 @@ class TviPlayerEngine(private val context: Context) {
             )
             .setConstantBitrateSeekingEnabled(true)
 
-        val mediaSourceFactory = DefaultMediaSourceFactory(context, extractorsFactory)
-            .setDataSourceFactory(httpFactory)
+        val mainMediaSourceFactory = DefaultMediaSourceFactory(context, extractorsFactory)
+            .setDataSourceFactory(mainHttpFactory)
 
-        // تخزين مؤقت متوازن لبثوث IPTV المباشرة (50/60fps) بدون تقطع
+        val audioMediaSourceFactory = DefaultMediaSourceFactory(context, extractorsFactory)
+            .setDataSourceFactory(audioHttpFactory)
+
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(5000, 30000, 2000, 3000)
             .build()
@@ -148,7 +230,7 @@ class TviPlayerEngine(private val context: Context) {
             .setEnableDecoderFallback(true)
 
         exoPlayer = ExoPlayer.Builder(context, mainRenderersFactory)
-            .setMediaSourceFactory(mediaSourceFactory)
+            .setMediaSourceFactory(mainMediaSourceFactory)
             .setLoadControl(loadControl)
             .build()
 
@@ -165,7 +247,7 @@ class TviPlayerEngine(private val context: Context) {
         }.setEnableDecoderFallback(true)
 
         audioPlayer = ExoPlayer.Builder(context, audioRenderersFactory)
-            .setMediaSourceFactory(mediaSourceFactory)
+            .setMediaSourceFactory(audioMediaSourceFactory)
             .setLoadControl(loadControl)
             .build().apply {
                 trackSelectionParameters = trackSelectionParameters
@@ -186,13 +268,24 @@ class TviPlayerEngine(private val context: Context) {
         if (exoPlayer == null) init()
         currentUrl = url
         lastConfig = config
+        liveColorEffect.config = config
+
+        // تصفير عدادات القياس للقناة الجديدة
+        lastSampleTimeMs = SystemClock.elapsedRealtime()
+        lastSampleBytes = totalBytesTransferred.get()
+        lastRenderedFrames = 0
+        measuredBitrateKbps = 0
+        measuredFps = 0
 
         audioPlayer?.stop()
         exoPlayer?.volume = 1f
 
-        // لا نستدعي setVideoEffects أبداً إذا كان رفع الجودة مطفأً للحفاظ على العرض العتادي المباشر Zero-Copy
-        if (config.masterEnabled || hasAppliedEffectsOnce) {
-            applyGpuEnhancements(config)
+        if (config.masterEnabled && !isEffectPipelineAttached) {
+            exoPlayer?.setVideoEffects(listOf(liveColorEffect))
+            isEffectPipelineAttached = true
+        } else if (!config.masterEnabled && isEffectPipelineAttached) {
+            exoPlayer?.setVideoEffects(emptyList())
+            isEffectPipelineAttached = false
         }
 
         exoPlayer?.setMediaItem(MediaItem.fromUri(url))
@@ -200,35 +293,23 @@ class TviPlayerEngine(private val context: Context) {
         exoPlayer?.playWhenReady = true
     }
 
-    fun applyGpuEnhancements(config: EnhancementConfig) {
+    // تحديث فوري لتعديل الصورة: ينشّط الفلتر مرة واحدة ثم يتغير لحظياً بدون أي إعادة تشغيل
+    fun applyPictureAdjustments(config: EnhancementConfig) {
         lastConfig = config
-        val player = exoPlayer ?: return
-        val effects = mutableListOf<Effect>()
+        liveColorEffect.config = config
 
-        if (config.masterEnabled) {
-            hasAppliedEffectsOnce = true
-            if (config.contrastStep != 0) {
-                val contrastVal = (config.contrastStep * 0.12f).coerceIn(-0.6f, 0.6f)
-                effects.add(Contrast(contrastVal))
-            }
-            if (config.saturationStep != 0 || config.brightnessStep != 0) {
-                val hsl = HslAdjustment.Builder()
-                    .adjustSaturation(config.saturationStep * 15f)
-                    .adjustLightness(config.brightnessStep * 8f)
-                    .build()
-                effects.add(hsl)
-            }
-            if (config.warmthStep != 0) {
-                val red = (1.0f + config.warmthStep * 0.04f).coerceIn(0.8f, 1.25f)
-                val blue = (1.0f - config.warmthStep * 0.04f).coerceIn(0.8f, 1.25f)
-                val rgb = RgbAdjustment.Builder()
-                    .setRedScale(red)
-                    .setBlueScale(blue)
-                    .build()
-                effects.add(rgb)
+        val player = exoPlayer ?: return
+        if (config.masterEnabled && !isEffectPipelineAttached) {
+            isEffectPipelineAttached = true
+            player.setVideoEffects(listOf(liveColorEffect))
+            val url = currentUrl
+            if (url != null) {
+                player.stop()
+                player.setMediaItem(MediaItem.fromUri(url))
+                player.prepare()
+                player.playWhenReady = true
             }
         }
-        player.setVideoEffects(effects)
     }
 
     fun attachExternalAudio(audioUrl: String, delayMs: Long) {
@@ -295,13 +376,33 @@ class TviPlayerEngine(private val context: Context) {
     fun getLiveHudInfo(): StreamHudInfo {
         val player = exoPlayer ?: return StreamHudInfo()
 
-        // قراءة الدقة من videoSize أولاً ثم videoFormat ثم currentTracks لضمان ظهورها دائماً
+        // 1. حساب البيتريت والفريمات الحقيقية من البث المباشر
+        val nowMs = SystemClock.elapsedRealtime()
+        val elapsedMs = nowMs - lastSampleTimeMs
+        val currentBytes = totalBytesTransferred.get()
+        val currentRenderedFrames = player.videoDecoderCounters?.renderedOutputBufferCount ?: 0
+
+        if (elapsedMs >= 900) {
+            val deltaBytes = (currentBytes - lastSampleBytes).coerceAtLeast(0L)
+            measuredBitrateKbps = ((deltaBytes * 8L) / elapsedMs).toInt()
+
+            val deltaFrames = (currentRenderedFrames - lastRenderedFrames).coerceAtLeast(0)
+            if (deltaFrames > 0) {
+                measuredFps = ((deltaFrames * 1000.0) / elapsedMs).roundToInt()
+            }
+
+            lastSampleTimeMs = nowMs
+            lastSampleBytes = currentBytes
+            lastRenderedFrames = currentRenderedFrames
+        }
+
+        // 2. قراءة الدقة
         var width = player.videoSize.width
         var height = player.videoSize.height
-        var fpsFloat = player.videoFormat?.frameRate ?: Format.NO_VALUE.toFloat()
-        var bitrate = player.videoFormat?.bitrate ?: Format.NO_VALUE
+        var formatFps = player.videoFormat?.frameRate ?: Format.NO_VALUE.toFloat()
+        var formatBitrate = player.videoFormat?.bitrate ?: Format.NO_VALUE
 
-        if (width <= 0 || height <= 0 || fpsFloat <= 0f || bitrate <= 0) {
+        if (width <= 0 || height <= 0) {
             for (group in player.currentTracks.groups) {
                 if (group.type == C.TRACK_TYPE_VIDEO && group.isSelected) {
                     for (i in 0 until group.length) {
@@ -309,8 +410,8 @@ class TviPlayerEngine(private val context: Context) {
                             val f = group.getTrackFormat(i)
                             if (width <= 0 && f.width > 0) width = f.width
                             if (height <= 0 && f.height > 0) height = f.height
-                            if (fpsFloat <= 0f && f.frameRate > 0f) fpsFloat = f.frameRate
-                            if (bitrate <= 0 && f.bitrate > 0) bitrate = f.bitrate
+                            if (formatFps <= 0f && f.frameRate > 0f) formatFps = f.frameRate
+                            if (formatBitrate <= 0 && f.bitrate > 0) formatBitrate = f.bitrate
                         }
                     }
                 }
@@ -326,11 +427,21 @@ class TviPlayerEngine(private val context: Context) {
             else -> "--"
         }
 
-        val fpsVal = if (fpsFloat > 0f) fpsFloat.roundToInt() else 0
-        val bitrateKbps = if (bitrate > 0) bitrate / 1000 else 0
+        val finalFps = when {
+            formatFps > 0f -> formatFps.roundToInt()
+            measuredFps > 0 -> measuredFps
+            else -> 0
+        }
+
+        val finalBitrateKbps = when {
+            measuredBitrateKbps > 0 -> measuredBitrateKbps
+            formatBitrate > 0 -> formatBitrate / 1000
+            else -> 0
+        }
+
         val dropped = player.videoDecoderCounters?.droppedBufferCount ?: 0
 
-        val ratingText = if (height > 0 || bitrateKbps > 0) {
+        val ratingText = if (height > 0 || finalBitrateKbps > 0) {
             var score = 0.0
             score += when (qualityLabel) {
                 "4K" -> 2.0
@@ -340,15 +451,15 @@ class TviPlayerEngine(private val context: Context) {
                 else -> 0.5
             }
             score += when {
-                fpsVal >= 48 -> 1.5
-                fpsVal >= 24 -> 0.75
+                finalFps >= 48 -> 1.5
+                finalFps >= 24 -> 0.75
                 else -> 0.5
             }
             score += when {
-                bitrateKbps >= 6000 -> 1.0
-                bitrateKbps >= 3000 -> 0.65
-                bitrateKbps >= 1000 -> 0.35
-                else -> 0.25
+                finalBitrateKbps >= 6000 -> 1.0
+                finalBitrateKbps >= 3000 -> 0.65
+                finalBitrateKbps >= 1000 -> 0.35
+                else -> 0.2
             }
             score += when {
                 dropped == 0 -> 0.5
@@ -362,8 +473,8 @@ class TviPlayerEngine(private val context: Context) {
 
         return StreamHudInfo(
             qualityLabel = qualityLabel,
-            fps = if (fpsVal > 0) "${fpsVal}fps" else "--",
-            bitrateKbps = bitrateKbps,
+            fps = if (finalFps > 0) "${finalFps}fps" else "--",
+            bitrateKbps = finalBitrateKbps,
             ratingText = ratingText
         )
     }
@@ -373,5 +484,6 @@ class TviPlayerEngine(private val context: Context) {
         exoPlayer?.release()
         audioPlayer = null
         exoPlayer = null
+        isEffectPipelineAttached = false
     }
 }
