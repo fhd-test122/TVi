@@ -56,7 +56,7 @@ private const val FAVORITES_CAT_ID = "__FAVORITES__"
 private const val HIDDEN_CAT_ID = "__HIDDEN__"
 
 enum class ActivePanel {
-    NONE, CHANNELS, ENHANCEMENT, AUDIO_SYNC, MANAGE_CATEGORIES, MANAGE_AUDIO_CHANNELS, SETTINGS, DIRECT_INPUT
+    NONE, CHANNELS, PICTURE_ADJUST, AUDIO_SYNC, MANAGE_CATEGORIES, MANAGE_AUDIO_CHANNELS, SETTINGS, DIRECT_INPUT
 }
 
 enum class AudioSourceTab { INTERNAL, EXTERNAL_M3U, PINNED_CHANNELS }
@@ -85,7 +85,7 @@ fun LiveHudOverlay(
     LaunchedEffect(Unit) {
         while (true) {
             hudInfo = playerEngine.getLiveHudInfo()
-            delay(1200)
+            delay(1000)
         }
     }
 
@@ -134,8 +134,6 @@ fun PlayerScreen(
     var selectedCategoryId by remember { mutableStateOf(repository.getLastCategoryId()) }
     var channels by remember { mutableStateOf<List<ChannelEntity>>(emptyList()) }
     var channelSearchQuery by remember { mutableStateOf("") }
-
-    // القناة المحددة بالضغط المطول (لإظهار خياري المفضلة أو الإخفاء)
     var channelActionTarget by remember { mutableStateOf<ChannelEntity?>(null) }
 
     var currentChannelId by remember { mutableStateOf<Int?>(null) }
@@ -387,7 +385,7 @@ fun PlayerScreen(
                 }
             }
     ) {
-        // 1. سطح عرض الفيديو (Media3 PlayerView)
+        // 1. سطح عرض الفيديو
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
@@ -439,8 +437,8 @@ fun PlayerScreen(
 
                 Button(
                     colors = tvButtonColors,
-                    onClick = { activePanel = ActivePanel.ENHANCEMENT }
-                ) { Text("رفع الجودة") }
+                    onClick = { activePanel = ActivePanel.PICTURE_ADJUST }
+                ) { Text("تعديل الصورة") }
 
                 Button(
                     colors = tvButtonColors,
@@ -454,7 +452,7 @@ fun PlayerScreen(
             }
         }
 
-        // 4. قائمة القنوات الجانبية (أول مجموعة المفضلة، وآخر مجموعة القنوات المخفية)
+        // 4. قائمة القنوات الجانبية
         if (activePanel == ActivePanel.CHANNELS) {
             Row(
                 modifier = Modifier
@@ -465,7 +463,6 @@ fun PlayerScreen(
                     .padding(10.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                // عمود المجموعات
                 Column(modifier = Modifier.weight(0.40f).fillMaxHeight()) {
                     Text("المجموعات (◀ للأولى)", color = Color(0xFF4CC9F0), fontSize = 13.sp)
                     Spacer(Modifier.height(6.dp))
@@ -473,7 +470,6 @@ fun PlayerScreen(
                         state = categoriesListState,
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        // أول مجموعة: القنوات المفضلة
                         item {
                             Button(
                                 modifier = Modifier
@@ -497,7 +493,6 @@ fun PlayerScreen(
                             ) { Text("★ المفضلة") }
                         }
 
-                        // المجموعات الظاهرة
                         itemsIndexed(visibleCategories, key = { _, c -> c.categoryId }) { _, cat ->
                             Button(
                                 modifier = Modifier
@@ -520,7 +515,6 @@ fun PlayerScreen(
                             ) { Text(cat.name, maxLines = 1) }
                         }
 
-                        // آخر مجموعة: القنوات المخفية لإعادتها في أي وقت
                         item {
                             Button(
                                 modifier = Modifier
@@ -549,7 +543,6 @@ fun PlayerScreen(
                     }
                 }
 
-                // عمود القنوات المرقم + البحث
                 Column(modifier = Modifier.weight(0.60f).fillMaxHeight()) {
                     BasicTextField(
                         value = channelSearchQuery,
@@ -615,7 +608,6 @@ fun PlayerScreen(
                                 colors = if (isPlaying) playingChannelColors else tvButtonColors,
                                 onClick = {
                                     if (ch.isHidden) {
-                                        // في قائمة القنوات المخفية، الضغط يفتح خيار إعادتها
                                         channelActionTarget = ch
                                     } else {
                                         playChannel(ch, index)
@@ -623,9 +615,7 @@ fun PlayerScreen(
                                         showControls = false
                                     }
                                 },
-                                onLongClick = {
-                                    channelActionTarget = ch
-                                }
+                                onLongClick = { channelActionTarget = ch }
                             ) {
                                 val playMark = if (isPlaying) "▶ " else ""
                                 val favMark = if (ch.isFavorite) "★ " else ""
@@ -637,7 +627,7 @@ fun PlayerScreen(
             }
         }
 
-        // نافذة خيارات الضغط المطول على القناة (المفضلة / الإخفاء)
+        // نافذة خيارات الضغط المطول على القناة
         channelActionTarget?.let { target ->
             Box(
                 modifier = Modifier
@@ -671,9 +661,7 @@ fun PlayerScreen(
                                 )
                             }
                         }
-                    ) {
-                        Text(if (target.isFavorite) "إزالة من المفضلة" else "إضافة إلى المفضلة ★")
-                    }
+                    ) { Text(if (target.isFavorite) "إزالة من المفضلة" else "إضافة إلى المفضلة ★") }
 
                     Button(
                         modifier = Modifier.fillMaxWidth(),
@@ -690,9 +678,7 @@ fun PlayerScreen(
                                 )
                             }
                         }
-                    ) {
-                        Text(if (target.isHidden) "إعادة إظهار القناة ✓" else "إخفاء القناة")
-                    }
+                    ) { Text(if (target.isHidden) "إعادة إظهار القناة ✓" else "إخفاء القناة") }
 
                     Button(
                         modifier = Modifier.fillMaxWidth(),
@@ -844,8 +830,8 @@ fun PlayerScreen(
             }
         }
 
-        // 6. الشريط الجانبي لرفع الجودة
-        if (activePanel == ActivePanel.ENHANCEMENT) {
+        // 6. الشريط الجانبي لتعديل الصورة (تغيير فوري مباشر عبر GPU RgbMatrix)
+        if (activePanel == ActivePanel.PICTURE_ADJUST) {
             Column(
                 modifier = Modifier
                     .align(Alignment.CenterEnd)
@@ -855,16 +841,16 @@ fun PlayerScreen(
                     .padding(14.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text("رفع الجودة (GPU مباشر)", color = Color(0xFF4CC9F0), fontSize = 15.sp)
+                Text("تعديل الصورة (مباشر)", color = Color(0xFF4CC9F0), fontSize = 15.sp)
 
                 Button(
                     modifier = Modifier.fillMaxWidth().focusRequester(panelFocus),
                     colors = if (enhancementConfig.masterEnabled) playingChannelColors else tvButtonColors,
                     onClick = {
                         enhancementConfig = enhancementConfig.copy(masterEnabled = !enhancementConfig.masterEnabled)
-                        playerEngine.applyGpuEnhancements(enhancementConfig)
+                        playerEngine.applyPictureAdjustments(enhancementConfig)
                     }
-                ) { Text(if (enhancementConfig.masterEnabled) "الحالة: محسن (اضغط للأصلي)" else "الحالة: أصلي (مطفأ)") }
+                ) { Text(if (enhancementConfig.masterEnabled) "الحالة: معدّل (اضغط للأصلي)" else "الحالة: أصلي (اضغط للتفعيل)") }
 
                 @Composable
                 fun stepButton(label: String, value: Int, onUpdate: (Int) -> Unit) {
@@ -888,19 +874,19 @@ fun PlayerScreen(
 
                 stepButton("التباين", enhancementConfig.contrastStep) { v ->
                     enhancementConfig = enhancementConfig.copy(masterEnabled = true, contrastStep = v)
-                    playerEngine.applyGpuEnhancements(enhancementConfig)
+                    playerEngine.applyPictureAdjustments(enhancementConfig)
                 }
                 stepButton("الألوان", enhancementConfig.saturationStep) { v ->
                     enhancementConfig = enhancementConfig.copy(masterEnabled = true, saturationStep = v)
-                    playerEngine.applyGpuEnhancements(enhancementConfig)
+                    playerEngine.applyPictureAdjustments(enhancementConfig)
                 }
                 stepButton("السطوع", enhancementConfig.brightnessStep) { v ->
                     enhancementConfig = enhancementConfig.copy(masterEnabled = true, brightnessStep = v)
-                    playerEngine.applyGpuEnhancements(enhancementConfig)
+                    playerEngine.applyPictureAdjustments(enhancementConfig)
                 }
                 stepButton("حرارة اللون", enhancementConfig.warmthStep) { v ->
                     enhancementConfig = enhancementConfig.copy(masterEnabled = true, warmthStep = v)
-                    playerEngine.applyGpuEnhancements(enhancementConfig)
+                    playerEngine.applyPictureAdjustments(enhancementConfig)
                 }
 
                 Button(
@@ -908,13 +894,13 @@ fun PlayerScreen(
                     colors = tvButtonColors,
                     onClick = {
                         enhancementConfig = EnhancementConfig()
-                        playerEngine.applyGpuEnhancements(enhancementConfig)
+                        playerEngine.applyPictureAdjustments(enhancementConfig)
                     }
                 ) { Text("استعادة الافتراضي") }
             }
         }
 
-        // 7. إدارة القنوات الصوتية الثابتة (بحث كامل بدون حد 100)
+        // 7. إدارة القنوات الصوتية الثابتة
         if (activePanel == ActivePanel.MANAGE_AUDIO_CHANNELS) {
             Column(
                 modifier = Modifier
