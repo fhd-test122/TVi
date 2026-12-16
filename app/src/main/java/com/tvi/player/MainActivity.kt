@@ -3,16 +3,49 @@ package com.tvi.player
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.runtime.*
+import com.tvi.player.data.LocalWebServer
+import com.tvi.player.data.PlaylistRepository
 import com.tvi.player.ui.PlayerScreen
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
+    private var webServer: LocalWebServer? = null
+    private lateinit var repository: PlaylistRepository
+    private val syncTriggerState = mutableStateOf(0)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        repository = PlaylistRepository(this)
+
+        // تشغيل خادم الإعداد المحلي على المنفذ 8080 لإدخال الاشتراك من الجوال
+        webServer = LocalWebServer(repository) {
+            triggerPlaylistSync()
+        }.also {
+            runCatching { it.start() }
+        }
+
         setContent {
-            // رابط بث تجريبي للتأكد من عمل المحرك والـ HUD في المرحلة 2
+            val trigger by syncTriggerState
             PlayerScreen(
-                testStreamUrl = "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8"
+                repository = repository,
+                syncTrigger = trigger,
+                onRequestSync = { triggerPlaylistSync() }
             )
         }
+    }
+
+    private fun triggerPlaylistSync() {
+        CoroutineScope(Dispatchers.IO).launch {
+            repository.syncCurrentSubscription()
+            syncTriggerState.value += 1
+        }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        webServer?.stop()
     }
 }
