@@ -75,7 +75,6 @@ interface TviDao {
     """)
     suspend fun getChannelsByCategory(categoryId: String, sortMode: String): List<ChannelEntity>
 
-    // تمت إزالة LIMIT 100 لعرض جميع القنوات المطابقة للاسم
     @Query("""
         SELECT * FROM channels
         WHERE isHidden = 0 AND name LIKE '%' || :query || '%'
@@ -86,7 +85,6 @@ interface TviDao {
     @Query("SELECT * FROM channels WHERE isFavorite = 1 AND isHidden = 0 ORDER BY name COLLATE NOCASE ASC")
     suspend fun getFavoriteChannels(): List<ChannelEntity>
 
-    // جلب القنوات المخفية لعرضها في آخر مجموعة
     @Query("SELECT * FROM channels WHERE isHidden = 1 ORDER BY name COLLATE NOCASE ASC")
     suspend fun getHiddenChannels(): List<ChannelEntity>
 
@@ -110,6 +108,22 @@ interface TviDao {
 
     @Query("SELECT delayMs FROM audio_delay_memory WHERE audioUrl = :audioUrl")
     suspend fun getAudioDelay(audioUrl: String): Long?
+
+    // استعلامات النسخ الاحتياطي والاستعادة
+    @Query("SELECT categoryId FROM categories WHERE isHidden = 1")
+    suspend fun getHiddenCategoryIds(): List<String>
+
+    @Query("SELECT streamId FROM channels WHERE isFavorite = 1")
+    suspend fun getFavoriteChannelIds(): List<Int>
+
+    @Query("SELECT streamId FROM channels WHERE isHidden = 1")
+    suspend fun getHiddenChannelIds(): List<Int>
+
+    @Query("SELECT streamId FROM channels WHERE isPinnedAudio = 1")
+    suspend fun getPinnedAudioIds(): List<Int>
+
+    @Query("SELECT * FROM audio_delay_memory")
+    suspend fun getAllAudioDelays(): List<AudioDelayEntity>
 }
 
 @Database(
