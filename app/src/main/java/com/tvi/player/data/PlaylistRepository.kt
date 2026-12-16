@@ -44,6 +44,18 @@ class PlaylistRepository(private val context: Context) {
         prefs.edit().putString("sort_mode", mode).apply()
     }
 
+    // حفظ واسترجاع آخر قناة مفتوحة
+    fun saveLastChannel(streamId: Int, categoryId: String?) {
+        prefs.edit()
+            .putInt("last_channel_id", streamId)
+            .putString("last_category_id", categoryId)
+            .apply()
+    }
+
+    fun getLastChannelId(): Int = prefs.getInt("last_channel_id", -1)
+
+    fun getLastCategoryId(): String? = prefs.getString("last_category_id", null)
+
     suspend fun syncCurrentSubscription(): Result<Int> = withContext(Dispatchers.IO) {
         runCatching {
             val mode = prefs.getString("mode", "") ?: ""
@@ -63,7 +75,6 @@ class PlaylistRepository(private val context: Context) {
         }
     }
 
-    // سحب البث المباشر فقط من Xtream Codes (يتجاهل الأفلام والمسلسلات تماماً)
     private suspend fun syncXtreamLiveOnly(host: String, user: String, pass: String): Int {
         val catUrl = "$host/player_api.php?username=$user&password=$pass&action=get_live_categories"
         val streamsUrl = "$host/player_api.php?username=$user&password=$pass&action=get_live_streams"
@@ -112,7 +123,6 @@ class PlaylistRepository(private val context: Context) {
         return channels.size
     }
 
-    // سحب البث المباشر فقط من رابط M3U (يتجاهل روابط الأفلام والمسلسلات)
     private suspend fun syncM3uLiveOnly(m3uUrl: String): Int {
         val content = fetchText(m3uUrl)
         val lines = content.lines()
@@ -130,7 +140,6 @@ class PlaylistRepository(private val context: Context) {
                 val groupMatch = Regex("""group-title="([^"]*)"""").find(trimmed)
                 currentGroup = groupMatch?.groupValues?.get(1)?.ifBlank { "عام" } ?: "عام"
             } else if (trimmed.startsWith("http")) {
-                // تجاهل الأفلام والمسلسلات
                 val lower = trimmed.lowercase()
                 if (lower.contains("/movie/") || lower.contains("/series/") ||
                     lower.endsWith(".mp4") || lower.endsWith(".mkv")) {
