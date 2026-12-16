@@ -8,6 +8,11 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.util.concurrent.TimeUnit
 
+data class ExternalAudioChannel(
+    val name: String,
+    val url: String
+)
+
 class PlaylistRepository(private val context: Context) {
     private val db = TviDatabase.getInstance(context)
     private val prefs = context.getSharedPreferences("tvi_prefs", Context.MODE_PRIVATE)
@@ -44,7 +49,6 @@ class PlaylistRepository(private val context: Context) {
         prefs.edit().putString("sort_mode", mode).apply()
     }
 
-    // حفظ واسترجاع آخر قناة مفتوحة
     fun saveLastChannel(streamId: Int, categoryId: String?) {
         prefs.edit()
             .putInt("last_channel_id", streamId)
@@ -55,6 +59,26 @@ class PlaylistRepository(private val context: Context) {
     fun getLastChannelId(): Int = prefs.getInt("last_channel_id", -1)
 
     fun getLastCategoryId(): String? = prefs.getString("last_category_id", null)
+
+    // جلب قائمة الصوتيات الخارجية (مثل SatFamily M3U)
+    suspend fun fetchExternalAudioChannels(): List<ExternalAudioChannel> = withContext(Dispatchers.IO) {
+        val url = getAudioM3uUrl()
+        if (url.isBlank()) return@withContext emptyList()
+        runCatching {
+            val content = fetchText(url)
+            val result = mutableListOf<ExternalAudioChannel>()
+            var currentName = "صوت خارجي"
+            for (line in content.lines()) {
+                val trimmed = line.trim()
+                if (trimmed.startsWith("#EXTINF")) {
+                    currentName = trimmed.substringAfterLast(",", "صوت خارجي").trim()
+                } else if (trimmed.startsWith("http")) {
+                    result.add(ExternalAudioChannel(currentName, trimmed))
+                }
+            }
+            result
+        }.getOrDefault(emptyList())
+    }
 
     suspend fun syncCurrentSubscription(): Result<Int> = withContext(Dispatchers.IO) {
         runCatching {
@@ -173,7 +197,7 @@ class PlaylistRepository(private val context: Context) {
     }
 
     private fun fetchText(url: String): String {
-        val request = Request.Builder().url(url).header("User-Agent", "TVi-Player/1.3").build()
+        val request = Request.Builder().url(url).header("User-Agent", "TVi-Player/1.4").build()
         client.newCall(request).execute().use { response ->
             if (!response.isSuccessful) error("HTTP ${response.code}")
             return response.body?.string() ?: ""
