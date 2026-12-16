@@ -1,7 +1,11 @@
 package com.tvi.player.player
 
 import android.content.Context
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.Paint
 import android.net.Uri
+import android.view.View
 import org.videolan.libvlc.LibVLC
 import org.videolan.libvlc.Media
 import org.videolan.libvlc.MediaPlayer
@@ -14,15 +18,15 @@ data class EnhancementConfig(
     val contrastStep: Int = 0,          // -5 .. +5
     val saturationStep: Int = 0,        // -5 .. +5
     val brightnessStep: Int = 0,        // -5 .. +5
-    val gammaStep: Int = 0,             // -5 .. +5 (توضيح الظلال)
-    val deinterlaceYadif2x: Boolean = false
+    val warmthStep: Int = 0,            // -5 .. +5
+    val shadowStep: Int = 0             // -5 .. +5
 )
 
 data class StreamHudInfo(
-    val qualityLabel: String = "--",    // SD, HD, FHD, 2K, 4K
+    val qualityLabel: String = "--",
     val fps: String = "--",
     val bitrateKbps: Int = 0,
-    val ratingText: String = "--"       // مثال: 5/4
+    val ratingText: String = "--"
 )
 
 data class AudioTrackOption(
@@ -35,6 +39,7 @@ class TviPlayerEngine(private val context: Context) {
     private var mediaPlayer: MediaPlayer? = null
     private var currentUrl: String? = null
     private var lastConfig: EnhancementConfig = EnhancementConfig()
+    private var attachedLayout: VLCVideoLayout? = null
 
     fun init(bufferMs: Int = 1500, userAgent: String = "TVi-Player/1.4") {
         if (libVlc != null) return
@@ -53,8 +58,9 @@ class TviPlayerEngine(private val context: Context) {
 
     fun attachView(videoLayout: VLCVideoLayout) {
         if (libVlc == null) init()
-        // استخدام SurfaceView (false) للحصول على سلاسة 50/60fps حقيقية وحدّة عالية بدون ثقل
-        mediaPlayer?.attachViews(videoLayout, null, false, false)
+        attachedLayout = videoLayout
+        // تفعيل TextureView مع HW Decoder الكامل لضمان عمل الفلاتر الفورية بدون إعادة تشغيل
+        mediaPlayer?.attachViews(videoLayout, null, false, true)
     }
 
     fun play(url: String, config: EnhancementConfig) {
@@ -65,42 +71,62 @@ class TviPlayerEngine(private val context: Context) {
 
         val media = Media(vlc, Uri.parse(url)).apply {
             setHWDecoderEnabled(true, true)
-            applyVlcEnhancements(this, config)
         }
         mediaPlayer?.media = media
         media.release()
         mediaPlayer?.play()
+        applyLiveVisualEnhancement(config)
     }
 
-    fun applyEnhancements(config: EnhancementConfig) {
+    // تطبيق فوري لرفع الجودة على الصورة المباشرة دون أي توقف أو إعادة تشغيل
+    fun applyLiveVisualEnhancement(config: EnhancementConfig) {
         lastConfig = config
-        val url = currentUrl ?: return
-        play(url, config)
+        val layout = attachedLayout ?: return
+        if (!config.masterEnabled) {
+            layout.setLayerType(View.LAYER_TYPE_NONE, null)
+            return
+        }
+
+        val saturation = (1.0f + config.saturationStep * 0.12f).coerceIn(0.3f, 1.9f)
+        val contrast = (1.0f + config.contrastStep * 0.08f).coerceIn(0.6f, 1.6f)
+        val brightness = config.brightnessStep * 10f
+        val shadowLift = config.shadowStep * 7f
+        val redScale = (1.0f + config.warmthStep * 0.04f).coerceIn(0.8f, 1.25f)
+        val blueScale = (1.0f - config.warmthStep * 0.04f).coerceIn(0.8f, 1.25f)
+
+        val satMatrix = ColorMatrix().apply { setSaturation(saturation) }
+
+        val t = (1f - contrast) * 128f + brightness + shadowLift
+        val colorAdjustMatrix = ColorMatrix(
+            floatArrayOf(
+                contrast * redScale, 0f, 0f, 0f, t,
+                0f, contrast, 0f, 0f, t,
+                0f, 0f, contrast * blueScale, 0f, t,
+                0f, 0f, 0f, 1f, 0f
+            )
+        )
+
+        satMatrix.postConcat(colorAdjustMatrix)
+        val paint = Paint().apply {
+            colorFilter = ColorMatrixColorFilter(satMatrix)
+        }
+        layout.setLayerType(View.LAYER_TYPE_HARDWARE, paint)
     }
 
-    private fun applyVlcEnhancements(media: Media, config: EnhancementConfig) {
-        if (!config.masterEnabled) return
+    // دمج مسار صوتي خارجي (SatFamily أو قناة أخرى) مع تطبيق التأخير المحفوظ
+    fun attachExternalAudio(audioUrl: String, delayMs: Long) {
+        mediaPlayer?.addSlave(IMedia.Slave.Type.Audio, Uri.parse(audioUrl), true)
+        mediaPlayer?.audioDelay = delayMs * 1000L
+    }
 
-        if (config.deinterlaceYadif2x) {
-            media.addOption(":deinterlace=1")
-            media.addOption(":deinterlace-mode=yadif2x")
-        }
+    fun setAudioDelayMs(delayMs: Long) {
+        mediaPlayer?.audioDelay = delayMs * 1000L
+    }
 
-        val hasColorChanges = config.contrastStep != 0 || config.saturationStep != 0 ||
-            config.brightnessStep != 0 || config.gammaStep != 0
-
-        if (hasColorChanges) {
-            val contrast = (1.0f + config.contrastStep * 0.08f).coerceIn(0.5f, 1.8f)
-            val saturation = (1.0f + config.saturationStep * 0.12f).coerceIn(0.3f, 2.0f)
-            val brightness = (1.0f + config.brightnessStep * 0.06f).coerceIn(0.6f, 1.5f)
-            val gamma = (1.0f + config.gammaStep * 0.08f).coerceIn(0.6f, 1.6f)
-
-            media.addOption(":video-filter=adjust")
-            media.addOption(":contrast=$contrast")
-            media.addOption(":saturation=$saturation")
-            media.addOption(":brightness=$brightness")
-            media.addOption(":gamma=$gamma")
-        }
+    fun resetToOriginalAudio() {
+        mediaPlayer?.audioDelay = 0L
+        val url = currentUrl ?: return
+        play(url, lastConfig)
     }
 
     fun stopPlayback() {
@@ -213,5 +239,6 @@ class TviPlayerEngine(private val context: Context) {
         libVlc?.release()
         mediaPlayer = null
         libVlc = null
+        attachedLayout = null
     }
 }
