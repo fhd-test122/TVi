@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.Effect
+import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.audio.AudioProcessor
@@ -19,17 +20,19 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.extractor.DefaultExtractorsFactory
+import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
 import androidx.media3.ui.PlayerView
 import java.nio.ByteBuffer
 import java.util.ArrayDeque
 import kotlin.math.roundToInt
 
 data class EnhancementConfig(
-    val masterEnabled: Boolean = false, // مطفأ افتراضياً لضمان أعلى أداء خام
-    val contrastStep: Int = 0,          // -5 .. +5
-    val saturationStep: Int = 0,        // -5 .. +5
-    val brightnessStep: Int = 0,        // -5 .. +5
-    val warmthStep: Int = 0             // -5 .. +5
+    val masterEnabled: Boolean = false,
+    val contrastStep: Int = 0,
+    val saturationStep: Int = 0,
+    val brightnessStep: Int = 0,
+    val warmthStep: Int = 0
 )
 
 data class StreamHudInfo(
@@ -46,7 +49,6 @@ data class AudioTrackOption(
     val isSelected: Boolean
 )
 
-// معالج تأخير صوتي مخصص لمزامنة الصوت الخارجي بدقة
 @OptIn(UnstableApi::class)
 class DelayAudioProcessor : BaseAudioProcessor() {
     @Volatile
@@ -115,30 +117,41 @@ class TviPlayerEngine(private val context: Context) {
 
     private var currentUrl: String? = null
     private var lastConfig: EnhancementConfig = EnhancementConfig()
+    private var hasAppliedEffectsOnce = false
 
-    fun init(userAgent: String = "TVi-Player/1.5") {
+    fun init(userAgent: String = "TVi-Player/1.6") {
         if (exoPlayer != null) return
 
         val httpFactory = DefaultHttpDataSource.Factory()
             .setUserAgent(userAgent)
             .setAllowCrossProtocolRedirects(true)
             .setConnectTimeoutMs(15000)
-            .setReadTimeoutMs(15000)
+            .setReadTimeoutMs(20000)
 
-        val mediaSourceFactory = DefaultMediaSourceFactory(context)
+        // إعدادات مستخرج MPEG-TS الخاصة بقنوات IPTV لمنع التوقف وهبوط الفريمات
+        val extractorsFactory = DefaultExtractorsFactory()
+            .setTsExtractorFlags(
+                DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES or
+                    DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS
+            )
+            .setConstantBitrateSeekingEnabled(true)
+
+        val mediaSourceFactory = DefaultMediaSourceFactory(context, extractorsFactory)
             .setDataSourceFactory(httpFactory)
 
+        // تخزين مؤقت متوازن لبثوث IPTV المباشرة (50/60fps) بدون تقطع
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(1500, 15000, 1000, 1500)
+            .setBufferDurationsMs(5000, 30000, 2000, 3000)
             .build()
 
-        // 1. المشغل الرئيسي للفيديو (50/60fps عتادي + فلاتر GPU)
-        exoPlayer = ExoPlayer.Builder(context)
+        val mainRenderersFactory = DefaultRenderersFactory(context)
+            .setEnableDecoderFallback(true)
+
+        exoPlayer = ExoPlayer.Builder(context, mainRenderersFactory)
             .setMediaSourceFactory(mediaSourceFactory)
             .setLoadControl(loadControl)
             .build()
 
-        // 2. مشغل صوتي مستقل للصوتيات الخارجية وقنوات الصوت الثابتة (بدون فيديو)
         val audioRenderersFactory = object : DefaultRenderersFactory(context) {
             override fun buildAudioSink(
                 context: Context,
@@ -149,13 +162,12 @@ class TviPlayerEngine(private val context: Context) {
                     .setAudioProcessors(arrayOf(delayAudioProcessor))
                     .build()
             }
-        }
+        }.setEnableDecoderFallback(true)
 
         audioPlayer = ExoPlayer.Builder(context, audioRenderersFactory)
             .setMediaSourceFactory(mediaSourceFactory)
             .setLoadControl(loadControl)
             .build().apply {
-                // تعطيل مسار الفيديو في مشغل الصوت ليكون خفيفاً جداً
                 trackSelectionParameters = trackSelectionParameters
                     .buildUpon()
                     .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true)
@@ -177,20 +189,24 @@ class TviPlayerEngine(private val context: Context) {
 
         audioPlayer?.stop()
         exoPlayer?.volume = 1f
-        applyGpuEnhancements(config)
+
+        // لا نستدعي setVideoEffects أبداً إذا كان رفع الجودة مطفأً للحفاظ على العرض العتادي المباشر Zero-Copy
+        if (config.masterEnabled || hasAppliedEffectsOnce) {
+            applyGpuEnhancements(config)
+        }
 
         exoPlayer?.setMediaItem(MediaItem.fromUri(url))
         exoPlayer?.prepare()
         exoPlayer?.playWhenReady = true
     }
 
-    // تطبيق فلاتر الصورة عبر معالج الرسوميات (GPU Effects)
     fun applyGpuEnhancements(config: EnhancementConfig) {
         lastConfig = config
         val player = exoPlayer ?: return
         val effects = mutableListOf<Effect>()
 
         if (config.masterEnabled) {
+            hasAppliedEffectsOnce = true
             if (config.contrastStep != 0) {
                 val contrastVal = (config.contrastStep * 0.12f).coerceIn(-0.6f, 0.6f)
                 effects.add(Contrast(contrastVal))
@@ -215,7 +231,6 @@ class TviPlayerEngine(private val context: Context) {
         player.setVideoEffects(effects)
     }
 
-    // تشغيل صوت SatFamily أو أي قناة صوتية ثابتة في المشغل الصوتي المستقل
     fun attachExternalAudio(audioUrl: String, delayMs: Long) {
         if (audioPlayer == null) init()
         exoPlayer?.volume = 0f
@@ -279,10 +294,29 @@ class TviPlayerEngine(private val context: Context) {
 
     fun getLiveHudInfo(): StreamHudInfo {
         val player = exoPlayer ?: return StreamHudInfo()
-        val fmt = player.videoFormat
 
-        val width = fmt?.width ?: 0
-        val height = fmt?.height ?: 0
+        // قراءة الدقة من videoSize أولاً ثم videoFormat ثم currentTracks لضمان ظهورها دائماً
+        var width = player.videoSize.width
+        var height = player.videoSize.height
+        var fpsFloat = player.videoFormat?.frameRate ?: Format.NO_VALUE.toFloat()
+        var bitrate = player.videoFormat?.bitrate ?: Format.NO_VALUE
+
+        if (width <= 0 || height <= 0 || fpsFloat <= 0f || bitrate <= 0) {
+            for (group in player.currentTracks.groups) {
+                if (group.type == C.TRACK_TYPE_VIDEO && group.isSelected) {
+                    for (i in 0 until group.length) {
+                        if (group.isTrackSelected(i)) {
+                            val f = group.getTrackFormat(i)
+                            if (width <= 0 && f.width > 0) width = f.width
+                            if (height <= 0 && f.height > 0) height = f.height
+                            if (fpsFloat <= 0f && f.frameRate > 0f) fpsFloat = f.frameRate
+                            if (bitrate <= 0 && f.bitrate > 0) bitrate = f.bitrate
+                        }
+                    }
+                }
+            }
+        }
+
         val qualityLabel = when {
             height >= 2100 || width >= 3800 -> "4K"
             height >= 1400 -> "2K"
@@ -292,8 +326,8 @@ class TviPlayerEngine(private val context: Context) {
             else -> "--"
         }
 
-        val fpsVal = fmt?.frameRate?.takeIf { it > 0f }?.roundToInt() ?: 0
-        val bitrateKbps = (fmt?.bitrate?.takeIf { it > 0 } ?: 0) / 1000
+        val fpsVal = if (fpsFloat > 0f) fpsFloat.roundToInt() else 0
+        val bitrateKbps = if (bitrate > 0) bitrate / 1000 else 0
         val dropped = player.videoDecoderCounters?.droppedBufferCount ?: 0
 
         val ratingText = if (height > 0 || bitrateKbps > 0) {
@@ -308,13 +342,13 @@ class TviPlayerEngine(private val context: Context) {
             score += when {
                 fpsVal >= 48 -> 1.5
                 fpsVal >= 24 -> 0.75
-                else -> 0.25
+                else -> 0.5
             }
             score += when {
                 bitrateKbps >= 6000 -> 1.0
                 bitrateKbps >= 3000 -> 0.65
                 bitrateKbps >= 1000 -> 0.35
-                else -> 0.2
+                else -> 0.25
             }
             score += when {
                 dropped == 0 -> 0.5
